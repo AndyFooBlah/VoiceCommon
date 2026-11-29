@@ -38,7 +38,9 @@ import { renderHook, act, waitFor } from '@testing-library/react';
 import { ConnectionStatus } from '../../types';
 import { useSession, DEFAULT_LIVE_MODEL } from '../../hooks/useSession';
 import type { UseSessionOptions } from '../../hooks/useSession';
-import { ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { LIVE_API_VERSION, buildLiveConnectConfig } from '../../services/liveConnectConfig';
+import { mintLiveToken } from '../../services/config';
 
 // ---------------------------------------------------------------------------
 // Hoisted mocks — must be defined before vi.mock() hoisting
@@ -541,6 +543,65 @@ describe('startSession failure paths', () => {
 });
 
 // ---------------------------------------------------------------------------
+describe('unmount: a session never outlives its screen', () => {
+  it('stops a running session exactly as Stop does: connection closed, microphone released, recording uploaded, session finalized', async () => {
+    const { result, unmount } = renderSession();
+    await startSession(result);
+
+    await act(async () => { unmount(); });
+    await waitFor(() => expect(storageSpies.finalizeSession).toHaveBeenCalled());
+
+    expect(mockLiveSession.close).toHaveBeenCalledTimes(1);
+    expect(mockMixerStop).toHaveBeenCalledTimes(1);
+    expect(storageSpies.archiveAudioToGCS).toHaveBeenCalledTimes(1);
+    expect(storageSpies.finalizeSession.mock.calls[0][1]).toBe('completed');
+  });
+
+  it('does nothing when no session is running', async () => {
+    const { unmount } = renderSession();
+    await act(async () => { unmount(); });
+
+    expect(mockMixerStop).not.toHaveBeenCalled();
+    expect(mockLiveSession.close).not.toHaveBeenCalled();
+    expect(storageSpies.finalizeSession).not.toHaveBeenCalled();
+  });
+
+  it('abandons a session that was still being created: the microphone never opens and nothing connects', async () => {
+    let release!: (id: string) => void;
+    storageSpies.createSession.mockReturnValue(new Promise<string>((r) => { release = r; }));
+    const { result, unmount } = renderSession();
+
+    let started!: Promise<void>;
+    act(() => { started = result.current.startSession(); });
+    unmount();
+    await act(async () => { release('session-late'); await started; });
+
+    expect(mockMixerStart).not.toHaveBeenCalled();
+    expect(mockLiveConnect).not.toHaveBeenCalled();
+    expect(storageSpies.finalizeSession.mock.calls[0].slice(0, 2)).toEqual(['session-late', 'interrupted']);
+  });
+
+  it('closes a connection that opened after the screen had already closed, and releases the microphone', async () => {
+    let release!: (s: typeof mockLiveSession) => void;
+    mockLiveConnect.mockImplementation(({ callbacks }: { callbacks: Record<string, unknown> }) => {
+      capturedCallbacks.current = callbacks as Record<string, (...args: unknown[]) => unknown>;
+      return new Promise<typeof mockLiveSession>((r) => { release = r; });
+    });
+    const { result, unmount } = renderSession();
+
+    let started!: Promise<void>;
+    act(() => { started = result.current.startSession(); });
+    await waitFor(() => expect(mockLiveConnect).toHaveBeenCalled());
+    unmount();
+    await act(async () => { release(mockLiveSession); await started; });
+
+    expect(mockLiveSession.close).toHaveBeenCalled();
+    expect(mockMixerStop).toHaveBeenCalled();
+    expect(storageSpies.finalizeSession.mock.calls[0][1]).toBe('interrupted');
+  });
+});
+
+// ---------------------------------------------------------------------------
 describe('stopSession', () => {
   it('is a no-op when not recording', async () => {
     const { result } = renderSession();
@@ -885,6 +946,92 @@ describe('tool call dispatch', () => {
     expect(toolMsg?.toolResult).toBe('ok');
   });
 
+  // Shared by the three tests below: a tool that the test resolves by hand.
+  async function startWithSlowTool() {
+    let resolveTool: (res: string) => void = () => {};
+    const onToolCall = vi.fn().mockReturnValue(new Promise<string>((resolve) => { resolveTool = resolve; }));
+    const rendered = renderSession({ onToolCall });
+    await startSession(rendered.result);
+    act(() => {
+      capturedCallbacks.current.onmessage?.({
+        toolCall: { functionCalls: [{ id: 'call-async-1', name: 'slowTool', args: {} }] },
+      });
+    });
+    const finishTool = async () => {
+      await act(async () => {
+        resolveTool('late result');
+        await new Promise((res) => setTimeout(res, 10));
+      });
+    };
+    return { ...rendered, finishTool };
+  }
+
+  it('still answers the call after the early turnComplete of an asynchronous tool call', async () => {
+    // gemini-3.8-live: the turn that issues a call completes at once, before
+    // the tool has run. That must not make the hook drop the result.
+    const { finishTool } = await startWithSlowTool();
+    await act(async () => {
+      capturedCallbacks.current.onmessage?.({ serverContent: { generationComplete: true } });
+      capturedCallbacks.current.onmessage?.({ serverContent: { turnComplete: true } });
+    });
+    await finishTool();
+    expect(mockLiveSession.sendToolResponse).toHaveBeenCalledTimes(1);
+    expect(mockLiveSession.sendToolResponse).toHaveBeenCalledWith({
+      functionResponses: [{ id: 'call-async-1', name: 'slowTool', response: { result: 'late result' } }],
+    });
+  });
+
+  it('does not answer a call the server cancelled by id, even after the early turnComplete', async () => {
+    // The turn id has moved on (early turnComplete), so only the server's
+    // toolCallCancellation identifies this call as no longer wanted.
+    const { result, finishTool } = await startWithSlowTool();
+    await act(async () => {
+      capturedCallbacks.current.onmessage?.({ serverContent: { turnComplete: true } });
+      capturedCallbacks.current.onmessage?.({ toolCallCancellation: { ids: ['call-async-1'] } });
+    });
+    await finishTool();
+    expect(mockLiveSession.sendToolResponse).not.toHaveBeenCalled();
+    // The tool did run, so it is still in the record.
+    expect(result.current.messages.find((m) => m.role === 'tool')?.toolName).toBe('slowTool');
+  });
+
+  it('answers a call when the server cancelled a different one', async () => {
+    const { finishTool } = await startWithSlowTool();
+    await act(async () => {
+      capturedCallbacks.current.onmessage?.({ toolCallCancellation: { ids: ['some-other-call'] } });
+    });
+    await finishTool();
+    expect(mockLiveSession.sendToolResponse).toHaveBeenCalledTimes(1);
+  });
+
+  it('persists what the bot said before a tool call as its own entry, ahead of the tool entry', async () => {
+    const onToolCall = vi.fn().mockResolvedValue('sunny');
+    const { result } = renderSession({ onToolCall, liveModel: 'gemini-3.1-flash-live-preview' });
+    await startSession(result);
+
+    await act(async () => {
+      capturedCallbacks.current.onmessage?.({ serverContent: { outputTranscription: { text: 'One moment.' } } });
+      capturedCallbacks.current.onmessage?.({
+        toolCall: { functionCalls: [{ id: 'fc-1', name: 'getWeather', args: {} }] },
+      });
+      await new Promise((res) => setTimeout(res, 10));
+      capturedCallbacks.current.onmessage?.({ serverContent: { outputTranscription: { text: 'It is sunny.' } } });
+      capturedCallbacks.current.onmessage?.({ serverContent: { turnComplete: true } });
+    });
+
+    const lastSync = storageSpies.syncTranscriptToFirestore.mock.calls.at(-1)![1] as Array<{ role: string; text: string }>;
+    expect(lastSync.map((e) => `${e.role}:${e.text}`)).toEqual([
+      'bot:One moment.',
+      'tool:[getWeather]',
+      'bot:It is sunny.',
+    ]);
+    expect(result.current.messages.map((m) => `${m.role}:${m.text}`)).toEqual([
+      'bot:One moment.',
+      'tool:[getWeather]',
+      'bot:It is sunny.',
+    ]);
+  });
+
   it('does not send sendToolResponse if user interrupts before tool call finishes', async () => {
     let resolveTool: (res: string) => void = () => {};
     const toolPromise = new Promise<string>((resolve) => {
@@ -955,21 +1102,84 @@ describe('endSession tool', () => {
     });
   });
 
-  it('calls onSessionEndRequest after sending tool response', async () => {
+  it('calls onSessionEndRequest after sending the tool response, once the bot has had time to reply', async () => {
+    // The bot called endSession without having said anything, so a spoken
+    // goodbye may still follow the acknowledgement. The hook gives it a grace
+    // period before asking the app to end the session. (Real traces, with
+    // audio on a virtual clock, are replayed in useSession.replay.test.ts.)
     const onSessionEndRequest = vi.fn();
     const { result } = renderSession({ onSessionEndRequest });
     await startSession(result);
 
-    await act(async () => {
-      capturedCallbacks.current.onmessage?.({
-        toolCall: {
-          functionCalls: [{ id: 'end-call-2', name: 'endSession', args: {} }],
-        },
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        capturedCallbacks.current.onmessage?.({
+          toolCall: {
+            functionCalls: [{ id: 'end-call-2', name: 'endSession', args: {} }],
+          },
+        });
+        await vi.advanceTimersByTimeAsync(10);
       });
-      await new Promise((res) => setTimeout(res, 10));
-    });
+      // Acknowledged at once, but the app is not asked to stop yet.
+      expect(mockLiveSession.sendToolResponse).toHaveBeenCalledTimes(1);
+      expect(onSessionEndRequest).not.toHaveBeenCalled();
 
-    expect(onSessionEndRequest).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(onSessionEndRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not ask the app to end a session that was stopped while the goodbye was playing', async () => {
+    const onSessionEndRequest = vi.fn();
+    const { result } = renderSession({ onSessionEndRequest });
+    await startSession(result);
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        capturedCallbacks.current.onmessage?.({
+          toolCall: { functionCalls: [{ id: 'end-call-3', name: 'endSession', args: {} }] },
+        });
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      // The user presses Stop before the wait is over.
+      await act(async () => {
+        await result.current.stopSession();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(onSessionEndRequest).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('acknowledges a repeated endSession call without starting a second wait', async () => {
+    const onSessionEndRequest = vi.fn();
+    const { result } = renderSession({ onSessionEndRequest });
+    await startSession(result);
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        for (const id of ['end-a', 'end-b']) {
+          capturedCallbacks.current.onmessage?.({
+            toolCall: { functionCalls: [{ id, name: 'endSession', args: {} }] },
+          });
+        }
+        await vi.advanceTimersByTimeAsync(6_000);
+      });
+      expect(mockLiveSession.sendToolResponse).toHaveBeenCalledTimes(2);
+      expect(onSessionEndRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('does not call onToolCall for the endSession tool', async () => {
@@ -1142,25 +1352,75 @@ describe('manualTurnControl', () => {
 
 // ---------------------------------------------------------------------------
 describe('liveModel / thinkingLevel', () => {
-  it('defaults to the legacy model and MINIMAL thinking (unchanged behaviour)', async () => {
+  it('defaults to gemini-3.8-live and omits thinkingConfig (auto)', async () => {
     const { result } = renderSession({});
     await startSession(result);
 
     const callArgs = mockLiveConnect.mock.calls[0][0];
     expect(callArgs.model).toBe(DEFAULT_LIVE_MODEL);
-    expect(callArgs.model).toBe('gemini-3.1-flash-live-preview');
-    expect(callArgs.config.thinkingConfig).toEqual({ thinkingLevel: 'MINIMAL' });
+    expect(callArgs.model).toBe('gemini-3.8-live');
+    // gemini-3.8-live closes the socket with 1007 if thinkingConfig is present.
+    expect('thinkingConfig' in callArgs.config).toBe(false);
+  });
+
+  it('passes exactly buildLiveConnectConfig output to live.connect for the default', async () => {
+    const { result } = renderSession({});
+    await startSession(result);
+
+    // One code path: what the hook sends is what the builder (and therefore
+    // the live conformance kit) produces for the same inputs.
+    expect(mockLiveConnect.mock.calls[0][0].config).toEqual(
+      buildLiveConnectConfig({ systemInstruction: DEFAULT_OPTIONS.systemInstruction }),
+    );
+  });
+
+  it('passes exactly buildLiveConnectConfig output for a fully customised session', async () => {
+    const tools = [{ name: 'getWeather', description: 'Weather', parameters: { type: 'object', properties: {} } }];
+    const speechConfig = { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } } };
+    const { result } = renderSession({
+      liveModel: 'gemini-3.8-live-extended-thinking',
+      thinkingLevel: ThinkingLevel.MEDIUM,
+      tools: tools as any,
+      speechConfig,
+      endOfSpeechSilenceMs: 2500,
+      endOfSpeechSensitivity: 'LOW',
+    });
+    await startSession(result);
+
+    const callArgs = mockLiveConnect.mock.calls[0][0];
+    expect(callArgs.model).toBe('gemini-3.8-live-extended-thinking');
+    expect(callArgs.config).toEqual(
+      buildLiveConnectConfig({
+        model: 'gemini-3.8-live-extended-thinking',
+        systemInstruction: DEFAULT_OPTIONS.systemInstruction,
+        thinkingLevel: ThinkingLevel.MEDIUM,
+        tools: tools as any,
+        speechConfig,
+        endOfSpeechSilenceMs: 2500,
+        endOfSpeechSensitivity: 'LOW',
+      }),
+    );
   });
 
   it('uses an overridden liveModel', async () => {
-    const { result } = renderSession({ liveModel: 'gemini-3.8-live' });
+    const { result } = renderSession({ liveModel: 'gemini-3.8-live-extended-thinking' });
     await startSession(result);
 
-    expect(mockLiveConnect.mock.calls[0][0].model).toBe('gemini-3.8-live');
+    const callArgs = mockLiveConnect.mock.calls[0][0];
+    expect(callArgs.model).toBe('gemini-3.8-live-extended-thinking');
+    // 'auto' picks a level the model accepts (it requires one, rejects MINIMAL).
+    expect(callArgs.config.thinkingConfig).toEqual({ thinkingLevel: 'LOW' });
   });
 
-  it("omits thinkingConfig entirely when thinkingLevel is 'none'", async () => {
-    // gemini-3.8-live closes the socket with 1007 if thinkingConfig is present.
+  it("auto sends MINIMAL to the legacy 3.1 preview (pre-0.16 behaviour for that model)", async () => {
+    const { result } = renderSession({ liveModel: 'gemini-3.1-flash-live-preview' });
+    await startSession(result);
+
+    expect(mockLiveConnect.mock.calls[0][0].config.thinkingConfig).toEqual({ thinkingLevel: 'MINIMAL' });
+  });
+
+  it("omits thinkingConfig entirely when thinkingLevel is 'none' (0.15 consumers, unchanged)", async () => {
+    // What every app on 0.15.0 passes: liveModel + thinkingLevel 'none'.
     const { result } = renderSession({
       liveModel: 'gemini-3.8-live',
       thinkingLevel: 'none',
@@ -1168,6 +1428,7 @@ describe('liveModel / thinkingLevel', () => {
     await startSession(result);
 
     const callArgs = mockLiveConnect.mock.calls[0][0];
+    expect(callArgs.model).toBe('gemini-3.8-live');
     expect(callArgs.config.thinkingConfig).toBeUndefined();
     expect('thinkingConfig' in callArgs.config).toBe(false);
   });
@@ -1181,6 +1442,142 @@ describe('liveModel / thinkingLevel', () => {
 
     expect(mockLiveConnect.mock.calls[0][0].config.thinkingConfig).toEqual({
       thinkingLevel: 'HIGH',
+    });
+  });
+
+  it('passes an explicit level through for a model id the registry does not know', async () => {
+    const { result } = renderSession({
+      liveModel: 'gemini-99-live-future',
+      thinkingLevel: ThinkingLevel.HIGH,
+    });
+    await startSession(result);
+
+    const callArgs = mockLiveConnect.mock.calls[0][0];
+    expect(callArgs.model).toBe('gemini-99-live-future');
+    expect(callArgs.config.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
+  });
+
+  it('fails BEFORE connecting, with an actionable error, for a level the model rejects', async () => {
+    const { result } = renderSession({
+      liveModel: 'gemini-3.8-live',
+      thinkingLevel: ThinkingLevel.MINIMAL,
+    });
+    await act(async () => {
+      await result.current.startSession();
+    });
+
+    // No token minted, no socket opened: the mistake never reaches the server.
+    expect(mintLiveToken).not.toHaveBeenCalled();
+    expect(mockLiveConnect).not.toHaveBeenCalled();
+    expect(result.current.connectionStatus).toBe(ConnectionStatus.ERROR);
+    expect(result.current.error).toContain("'gemini-3.8-live'");
+    expect(result.current.error).toContain("'MINIMAL'");
+    expect(result.current.error).toContain("Fix: remove thinkingLevel, or pass 'auto' or 'none'");
+  });
+
+  it('fails before connecting for a model the registry marks shut down', async () => {
+    const { result } = renderSession({ liveModel: 'gemini-2.0-flash-live-001' });
+    await act(async () => {
+      await result.current.startSession();
+    });
+
+    expect(mockLiveConnect).not.toHaveBeenCalled();
+    expect(result.current.error).toContain('was shut down on 2025-12-09');
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('setup rejected by the server', () => {
+  // The SDK's live.connect() resolves only after setupComplete. When the
+  // server rejects the setup it closes the socket and that promise never
+  // settles, so the hook must fail the start from the close event.
+  function connectThatNeverSettles() {
+    mockLiveConnect.mockImplementationOnce(async (args: any) => {
+      capturedCallbacks.current = args.callbacks;
+      return new Promise(() => {});
+    });
+  }
+
+  it('fails the start with the close code and reason instead of hanging', async () => {
+    connectThatNeverSettles();
+    const { result } = renderSession({ liveModel: 'gemini-99-live-future', thinkingLevel: ThinkingLevel.LOW });
+
+    await act(async () => {
+      const starting = result.current.startSession();
+      await waitFor(() => expect(mockLiveConnect).toHaveBeenCalledTimes(1));
+      capturedCallbacks.current.onclose({
+        code: 1007,
+        reason: 'Thinking level is not supported for this model.',
+        wasClean: true,
+      });
+      await starting;
+    });
+
+    expect(result.current.connectionStatus).toBe(ConnectionStatus.ERROR);
+    expect(result.current.error).toContain('closed the connection during setup');
+    expect(result.current.error).toContain('code 1007');
+    expect(result.current.error).toContain('Thinking level is not supported for this model.');
+    expect(result.current.error).toContain("'gemini-99-live-future'");
+    expect(result.current.isRecording).toBe(false);
+  });
+
+  it('does not try to resume a session that never started', async () => {
+    connectThatNeverSettles();
+    const { result } = renderSession({});
+
+    await act(async () => {
+      const starting = result.current.startSession();
+      await waitFor(() => expect(mockLiveConnect).toHaveBeenCalledTimes(1));
+      capturedCallbacks.current.onclose({ code: 1007, reason: 'Request contains an invalid argument.' });
+      await starting;
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(mockLiveConnect).toHaveBeenCalledTimes(1);
+    // The Firestore session created for the failed start is closed out.
+    expect(storageSpies.finalizeSession).toHaveBeenCalledWith(
+      'session-abc',
+      'interrupted',
+      0,
+      undefined,
+      'sessions',
+    );
+  });
+
+  it('still resumes when the socket closes AFTER setup completed', async () => {
+    const { result } = renderSession({});
+    await startSession(result);
+    expect(mockLiveConnect).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      capturedCallbacks.current.onclose({ code: 1011, reason: 'internal', wasClean: false });
+    });
+    await waitFor(() => expect(mockLiveConnect).toHaveBeenCalledTimes(2));
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('Live API version', () => {
+  it('opens the socket with the ephemeral token on the pinned API version', async () => {
+    const { result } = renderSession({});
+    await startSession(result);
+
+    expect(LIVE_API_VERSION).toBe('v1alpha');
+    expect(GoogleGenAI).toHaveBeenCalledWith({
+      apiKey: 'test-ephemeral-token',
+      httpOptions: { apiVersion: 'v1alpha' },
+    });
+  });
+
+  it('honours a liveApiVersion override', async () => {
+    const { result } = renderSession({ liveApiVersion: 'v1beta' });
+    await startSession(result);
+
+    expect(GoogleGenAI).toHaveBeenCalledWith({
+      apiKey: 'test-ephemeral-token',
+      httpOptions: { apiVersion: 'v1beta' },
     });
   });
 });
@@ -1306,8 +1703,14 @@ describe('onBotSpeaking callback', () => {
 
     // scheduleTimeRef is now 0.1 (startAt=0 + buffer.duration=0.1).
     // Advance currentTime past the scheduled end so the check passes:
-    //   scheduleTimeRef (0.1) <= currentTime (1.0) + 0.05 → true → fires false
+    //   scheduleTimeRef (0.1) <= currentTime (1.0) + 0.05 → true
     mockPlaybackContext.currentTime = 1.0;
+
+    // The provider says the reply is fully generated; only then does an
+    // empty playback queue mean the bot has stopped speaking.
+    await act(async () => {
+      capturedCallbacks.current.onmessage?.({ serverContent: { generationComplete: true } });
+    });
 
     // Trigger the onended handler
     await act(async () => {
@@ -1315,6 +1718,189 @@ describe('onBotSpeaking callback', () => {
     });
 
     expect(onBotSpeaking).toHaveBeenCalledWith(false);
+    mockPlaybackContext.currentTime = 0;
+  });
+
+  it('does not report the bot silent in a gap between audio chunks of one reply', async () => {
+    // The provider usually opens a reply with a one-sample chunk that ends
+    // the instant it is scheduled, before the next chunk arrives.
+    const onBotSpeaking = vi.fn();
+    let capturedOnEnded: (() => void) | null = null;
+    mockPlaybackContext.createBufferSource.mockReturnValue({
+      buffer: null,
+      connect: vi.fn(),
+      start: vi.fn(),
+      stop: vi.fn(),
+      set onended(fn: (() => void) | null) { capturedOnEnded = fn; },
+      get onended() { return capturedOnEnded; },
+      addEventListener: vi.fn(),
+    });
+    const { result } = renderSession({ onBotSpeaking });
+    await startSession(result);
+
+    await act(async () => {
+      capturedCallbacks.current.onmessage?.({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: btoa('\x00\x00') } }] },
+        },
+      });
+    });
+    mockPlaybackContext.currentTime = 1.0;
+    await act(async () => {
+      capturedOnEnded?.(); // the tiny chunk has "finished"; more audio is coming
+    });
+    expect(onBotSpeaking).toHaveBeenCalledWith(true);
+    expect(onBotSpeaking).not.toHaveBeenCalledWith(false);
+
+    // turnComplete with nothing queued: now the bot really is silent.
+    await act(async () => {
+      capturedCallbacks.current.onmessage?.({ serverContent: { turnComplete: true } });
+    });
+    expect(onBotSpeaking).toHaveBeenLastCalledWith(false);
+    mockPlaybackContext.currentTime = 0;
+  });
+
+  it('gives up waiting for a completion signal that never comes', async () => {
+    // Safety net: playback drained, no more audio, and neither
+    // generationComplete nor turnComplete ever arrives.
+    const onBotSpeaking = vi.fn();
+    let capturedOnEnded: (() => void) | null = null;
+    mockPlaybackContext.createBufferSource.mockReturnValue({
+      buffer: null,
+      connect: vi.fn(),
+      start: vi.fn(),
+      stop: vi.fn(),
+      set onended(fn: (() => void) | null) { capturedOnEnded = fn; },
+      get onended() { return capturedOnEnded; },
+      addEventListener: vi.fn(),
+    });
+    const { result } = renderSession({ onBotSpeaking });
+    await startSession(result);
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        capturedCallbacks.current.onmessage?.({
+          serverContent: {
+            modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: btoa('\x00\x00') } }] },
+          },
+        });
+      });
+      mockPlaybackContext.currentTime = 1.0;
+      await act(async () => {
+        capturedOnEnded?.();
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      expect(onBotSpeaking).not.toHaveBeenCalledWith(false);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      expect(onBotSpeaking).toHaveBeenLastCalledWith(false);
+    } finally {
+      vi.useRealTimers();
+      mockPlaybackContext.currentTime = 0;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('greeting echo mute', () => {
+  const micAudioSends = () =>
+    mockLiveSession.sendRealtimeInput.mock.calls.filter((c: any[]) => c[0]?.audio).length;
+  const micFrame = () =>
+    act(() => {
+      mockWorkletNode.port.onmessage?.({ data: { channelData: new Float32Array(320) } } as MessageEvent);
+    });
+
+  function captureOnEnded() {
+    const box: { fire: (() => void) | null } = { fire: null };
+    mockPlaybackContext.createBufferSource.mockReturnValue({
+      buffer: null,
+      connect: vi.fn(),
+      start: vi.fn(),
+      stop: vi.fn(),
+      set onended(fn: (() => void) | null) { box.fire = fn; },
+      get onended() { return box.fire; },
+      addEventListener: vi.fn(),
+    });
+    return box;
+  }
+
+  const audioMessage = {
+    serverContent: {
+      modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: btoa('\x00\x00\x00\x00') } }] },
+    },
+  };
+
+  it('forwards no microphone audio while the greeting is playing, then opens when it has finished', async () => {
+    const ended = captureOnEnded();
+    const { result } = renderSession({});
+    await startSession(result);
+
+    micFrame();
+    expect(micAudioSends()).toBe(0);
+
+    // First chunk of the greeting plays out before the next arrives.
+    await act(async () => { capturedCallbacks.current.onmessage?.(audioMessage); });
+    mockPlaybackContext.currentTime = 1.0;
+    await act(async () => { ended.fire?.(); });
+    micFrame();
+    expect(micAudioSends()).toBe(0); // still generating: a gap, not the end
+
+    // The greeting is fully generated and its audio has drained.
+    await act(async () => {
+      capturedCallbacks.current.onmessage?.({ serverContent: { generationComplete: true } });
+    });
+    micFrame();
+    expect(micAudioSends()).toBe(1);
+    mockPlaybackContext.currentTime = 0;
+  });
+
+  it('a tool call and its early turnComplete before any greeting audio do not open the microphone', async () => {
+    // gemini-3.8-live: a bot that looks something up before greeting sends
+    // toolCall, generationComplete and turnComplete with no audio at all.
+    const onToolCall = vi.fn().mockResolvedValue('context');
+    const { result } = renderSession({ onToolCall });
+    await startSession(result);
+
+    await act(async () => {
+      capturedCallbacks.current.onmessage?.({
+        toolCall: { functionCalls: [{ id: 'call_g1', name: 'loadContext', args: {} }] },
+      });
+      capturedCallbacks.current.onmessage?.({ serverContent: { generationComplete: true } });
+      capturedCallbacks.current.onmessage?.({ serverContent: { turnComplete: true } });
+      await new Promise((res) => setTimeout(res, 10));
+    });
+    micFrame();
+    expect(micAudioSends()).toBe(0);
+  });
+
+  it('on a model that reports interactionStatus, stays muted while the status is IN_PROGRESS', async () => {
+    const ended = captureOnEnded();
+    const onInteractionStatus = vi.fn();
+    const { result } = renderSession({ liveModel: 'gemini-3.8-live-extended-thinking', onInteractionStatus });
+    await startSession(result);
+
+    // A filler sentence, fully played, with turnComplete — but still IN_PROGRESS.
+    await act(async () => {
+      capturedCallbacks.current.onmessage?.(audioMessage);
+      capturedCallbacks.current.onmessage?.({ serverContent: { generationComplete: true } });
+      capturedCallbacks.current.onmessage?.({ serverContent: { turnComplete: true, interactionStatus: 'IN_PROGRESS' } });
+    });
+    mockPlaybackContext.currentTime = 1.0;
+    await act(async () => { ended.fire?.(); });
+    micFrame();
+    expect(micAudioSends()).toBe(0);
+    expect(onInteractionStatus).toHaveBeenLastCalledWith('IN_PROGRESS');
+
+    // The real greeting follows and the model reports IDLE.
+    await act(async () => {
+      capturedCallbacks.current.onmessage?.({ serverContent: { turnComplete: true, interactionStatus: 'IDLE' } });
+    });
+    micFrame();
+    expect(micAudioSends()).toBe(1);
+    expect(onInteractionStatus.mock.calls.map((c) => c[0])).toEqual(['IN_PROGRESS', 'IDLE']);
+    mockPlaybackContext.currentTime = 0;
   });
 });
 

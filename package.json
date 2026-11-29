@@ -1,6 +1,6 @@
 {
   "name": "@andyfooblah/voice-common",
-  "version": "0.15.0",
+  "version": "0.16.2",
   "description": "Reusable framework for building voice AI web applications powered by Google Gemini Live and Firebase.",
   "license": "Apache-2.0",
   "repository": {
@@ -23,10 +23,15 @@
     "./testing": {
       "import": "./dist/testing.js",
       "types": "./dist/testing/index.d.ts"
-    }
+    },
+    "./fixtures/*": "./fixtures/*",
+    "./package.json": "./package.json"
   },
   "files": [
-    "dist"
+    "dist",
+    "fixtures",
+    "TESTING.md",
+    "CHANGELOG.md"
   ],
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",
@@ -35,28 +40,30 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build && node scripts/check-bundle-for-secrets.mjs",
-    "build:lib": "vite build --config vite.lib.config.ts && node scripts/check-bundle-for-secrets.mjs",
+    "build:lib": "vite build --config vite.lib.config.ts && node scripts/check-bundle-for-secrets.mjs && node scripts/check-testing-entry.mjs",
     "check:bundle": "node scripts/check-bundle-for-secrets.mjs",
+    "check:testing-entry": "node scripts/check-testing-entry.mjs",
     "preview": "vite preview",
-    "lint": "eslint src --ext .ts,.tsx",
+    "lint": "node --require ./scripts/eslint-ts6-shim.cjs node_modules/eslint/bin/eslint.js src --ext .ts,.tsx",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:live": "vitest run --config vitest.live.config.ts",
     "deploy": "vite build && firebase deploy",
     "deploy:preview": "vite build && firebase hosting:channel:deploy preview"
   },
   "peerDependencies": {
     "@google/genai": "^2.0.0",
-    "firebase": "^12.0.0",
+    "firebase": "^12.0.0 || ^13.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
     "@andyfooblah/knowledge-common": "^1.2.0",
     "@eslint/js": "^10.0.1",
-    "@google/genai": "^2.0.1",
+    "@google/genai": "^3.0.0",
     "@tailwindcss/vite": "^4.2.0",
     "@testing-library/dom": "^10.4.1",
-    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/jest-dom": "^7.0.1",
     "@testing-library/react": "^16.3.2",
     "@testing-library/user-event": "^14.6.1",
     "@types/node": "^26.6.5",
@@ -69,9 +76,9 @@
     "@vitest/coverage-v8": "^5.0.1",
     "eslint": "^10.13.0",
     "eslint-plugin-react-hooks": "^7.0.1",
-    "firebase": "^12.9.0",
+    "firebase": "^13.1.0",
     "globals": "^17.4.0",
-    "jsdom": "^28.1.0",
+    "jsdom": "^31.0.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "react-router-dom": "^7.13.0",
@@ -82,6 +89,10 @@
     "vitest": "^5.0.1"
   },
   "overrides": {
+    "@andyfooblah/knowledge-common": {
+      "@google/genai": "$@google/genai",
+      "firebase": "$firebase"
+    },
     "@typescript-eslint/eslint-plugin": {
       "typescript": "$typescript"
     },
@@ -102,6 +113,8 @@
     },
     "@typescript-eslint/tsconfig-utils": {
       "typescript": "$typescript"
-    }
+    },
+    "@grpc/grpc-js": "^1.14.7",
+    "minimatch": "^11.0.1"
   }
 }
