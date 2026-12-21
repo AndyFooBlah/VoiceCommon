@@ -434,6 +434,56 @@ describe('checks', () => {
     expect(declared).toEqual(['endSession', 'lookupConformanceCodeWord']);
   });
 
+  it('tool-round-trip: hears the answer a turn after the filler ends (gemini-live-1)', async () => {
+    // Measured 2026-12-21 in CarBot and weatherbot-app: the bot is still
+    // finishing "let me check that for you" when the result goes back; that
+    // utterance ends, and the answer follows as a further turn.
+    fake.onConnect = (server) => {
+      server.accept();
+      server.onToolResponse = () => {
+        server.emit(audioPart(2400));
+        server.emit({ serverContent: { outputTranscription: { text: 'for you.' } } });
+        server.emit({ serverContent: { turnComplete: true } });
+        setTimeout(() => {
+          server.emit(audioPart(4800));
+          server.emit({ serverContent: { outputTranscription: { text: ' The code word is marigold.' } } });
+          server.emit({ serverContent: { turnComplete: true } });
+        }, 30);
+      };
+      setTimeout(() => {
+        server.emit(audioPart(2400));
+        server.emit({ serverContent: { outputTranscription: { text: 'Let me check that' } } });
+        server.emit({ toolCall: { functionCalls: [{ id: 'call_7', name: 'lookupConformanceCodeWord', args: {} }] } });
+      }, 5);
+    };
+    const result = await checkToolRoundTrip(target, undefined, { replyQuietMs: 500 });
+    expect(result).toMatchObject({ pass: true, status: 'pass' });
+    expect(result.metrics).toMatchObject({ replyTurns: 2, spokeBeforeToolResponse: true });
+    expect(String(result.metrics?.reply)).toMatch(/marigold/);
+  });
+
+  it('tool-round-trip: still fails when the expected words never come', async () => {
+    fake.onConnect = (server) => {
+      server.accept();
+      server.onToolResponse = () => {
+        server.emit(audioPart(2400));
+        server.emit({ serverContent: { outputTranscription: { text: 'for you.' } } });
+        server.emit({ serverContent: { turnComplete: true } });
+      };
+      setTimeout(
+        () => server.emit({ toolCall: { functionCalls: [{ id: 'call_8', name: 'lookupConformanceCodeWord', args: {} }] } }),
+        5,
+      );
+    };
+    const started = Date.now();
+    const result = await checkToolRoundTrip(target, undefined, { replyQuietMs: 300 });
+    expect(result).toMatchObject({ pass: false, status: 'fail' });
+    expect(result.detail).toMatch(/reply "for you\." does not mention "marigold"/);
+    expect(result.metrics).toMatchObject({ replyTurns: 1 });
+    // It gave up after the quiet window, not the 30 s timeout.
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
   it('tool-round-trip: fails without connecting when the probed tool is not declared', async () => {
     const result = await checkToolRoundTrip(target, { prompt: 'x', expectTool: 'notDeclared' });
     expect(result).toMatchObject({ pass: false, status: 'fail' });

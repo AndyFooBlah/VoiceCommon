@@ -4,6 +4,22 @@ All notable changes to `@andyfooblah/voice-common`. Entries before 0.14.0 were
 reconstructed from git history; where interim work shipped without a version
 bump it is folded into the next released version.
 
+## 0.17.2 (2026-12-21)
+
+**The test kit's `tool-round-trip` check hears the answer on `gemini-live-1`.** Test kit only; the
+browser library is unchanged.
+
+On `gemini-live-1` the bot is often still finishing its filler ("let me check that for you") when the
+tool result goes back, and the answer comes as a later turn. The check stopped at the first
+`turnComplete`, so it read the filler's last word as the reply ("Paris.", "you.") and failed. CarBot,
+weatherbot-app and BiographyBot all hit it on 2026-12-21; the latter two had replaced the check with
+their own.
+
+- The check now listens across turns. It stops once the expected words are heard, or when the bot stays
+  quiet for 5 s after a turn ends (`replyQuietMs` option). A reply that never mentions the expected
+  words still fails.
+- New metric `replyTurns`: how many turns the reply took.
+
 ## 0.17.1 (2026-12-21)
 
 **Bookkeeping tools no longer make the bot greet twice.** New option, no behaviour change unless you use

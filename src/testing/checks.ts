@@ -382,6 +382,14 @@ const BUILTIN_PROBE_TOOL: FunctionDeclaration = {
   parameters: { type: Type.OBJECT, properties: {}, required: [] },
 };
 
+/**
+ * How long tool-round-trip keeps listening after a turn ends for a further
+ * reply turn, when the expected words have not been heard yet. On the
+ * recorded traces the gap between the calling turn's end and the reply's
+ * first audio is about 1 s.
+ */
+const REPLY_QUIET_MS = 5_000;
+
 const BUILTIN_PROBE: ToolProbe = {
   prompt: 'Please call the lookupConformanceCodeWord tool now, then tell me the code word it returns.',
   expectTool: BUILTIN_PROBE_TOOL.name!,
@@ -397,9 +405,10 @@ const BUILTIN_PROBE: ToolProbe = {
 export function checkToolRoundTrip(
   target: LiveCheckTarget,
   probe?: ToolProbe,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; replyQuietMs?: number } = {},
 ): Promise<LiveCheckResult> {
   const usingBuiltin = !probe;
+  const replyQuietMs = options.replyQuietMs ?? REPLY_QUIET_MS;
   const active = probe ?? BUILTIN_PROBE;
   const config = usingBuiltin ? withExtraTool(target.config, BUILTIN_PROBE_TOOL) : target.config;
   const timeoutMs = options.timeoutMs ?? 30_000;
@@ -468,7 +477,33 @@ export function checkToolRoundTrip(
     const turnCompleteBeforeReply = session.trace
       .slice(afterResponse, replyAudioIndex)
       .some((e) => e.type === 'turnComplete');
-    await session.waitForType('turnComplete', timeoutMs, { since: replyAudioIndex });
+    // Listen across turns. gemini-live-1 often is still finishing its filler
+    // ("let me check that for you") when the result goes back, and the answer
+    // comes as a LATER turn: stopping at the first turnComplete read the
+    // filler's last word as the reply (CarBot, weatherbot-app and LegacyBot,
+    // 2026-12-21). Stop once the expected words are heard, or when the bot
+    // stays quiet for replyQuietMs after a turn ends.
+    let replyTurns = 0;
+    let listenFrom = replyAudioIndex;
+    const replyDeadline = Date.now() + timeoutMs;
+    for (;;) {
+      const turnEnd = await session.waitForType('turnComplete', Math.max(1, replyDeadline - Date.now()), {
+        since: listenFrom,
+      });
+      replyTurns += 1;
+      listenFrom = session.trace.indexOf(turnEnd) + 1;
+      if (active.expectInReply && wordMatchRatio(active.expectInReply, session.outputText(afterResponse)) >= 1) break;
+      const quietMs = Math.min(replyQuietMs, replyDeadline - Date.now());
+      if (quietMs <= 0) break;
+      const more = await session
+        .waitFor((e) => e.type === 'audio', quietMs, { since: listenFrom, description: 'a further reply turn' })
+        .catch((err) => {
+          if (err instanceof LiveWaitError && !err.closed) return undefined;
+          throw err;
+        });
+      if (!more) break;
+      listenFrom = session.trace.indexOf(more);
+    }
     const reply = session.outputText(afterResponse).trim();
     const metrics = {
       toolCallMs: ms(sentAt, callT),
@@ -477,6 +512,7 @@ export function checkToolRoundTrip(
       callIdPrefix: wanted.id.split('_')[0] || 'none',
       turnCompleteBeforeReply,
       spokeBeforeToolResponse: audioBeforeResponse > 0,
+      replyTurns,
       otherToolsCalled: othersCalled.join(','),
       reply: clip(reply, 60),
     };
