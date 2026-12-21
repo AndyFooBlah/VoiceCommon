@@ -162,6 +162,21 @@ export interface UseSessionOptions {
    */
   onToolCall?: (name: string, args: Record<string, unknown>) => Promise<string>;
   /**
+   * Names of tools whose results are bookkeeping the bot should not talk
+   * about (for example a tool that records a fact or updates a checklist).
+   *
+   * On a model with asynchronous function calling (`gemini-live-1`, and the
+   * legacy 3.8 model), every tool result makes the model speak again. A
+   * bookkeeping call made mid-greeting therefore produced a second greeting
+   * (LegacyBot#232, 1 in 25 live greetings). For the tools listed here the
+   * result is sent with `scheduling: SILENT`, so the model takes it without
+   * speaking — but only when the bot has spoken since the turn that issued
+   * the call began (before the call, or while the tool ran). A listed tool
+   * called *instead of* speaking is answered normally, so the bot is never
+   * left silent. Ignored on models that do not accept `scheduling`.
+   */
+  silentTools?: readonly string[];
+  /**
    * Called when the bot has ended the session with the 'endSession' tool AND
    * its closing words have finished playing (bounded by a 12 s cap). It is
    * safe to call `stopSession()` straight from this callback: the goodbye has
@@ -377,6 +392,8 @@ export function useSession(options: UseSessionOptions): UseSessionReturn {
   // ---------------------------------------------------------------------------
   const onToolCallRef = useRef(options.onToolCall);
   onToolCallRef.current = options.onToolCall;
+  const silentToolsRef = useRef(options.silentTools);
+  silentToolsRef.current = options.silentTools;
   const onSessionEndRequestRef = useRef(options.onSessionEndRequest);
   onSessionEndRequestRef.current = options.onSessionEndRequest;
   const onSessionEndRef = useRef(options.onSessionEnd);
@@ -1186,6 +1203,9 @@ export function useSession(options: UseSessionOptions): UseSessionReturn {
     calls: Array<{ id?: string; name?: string; args?: unknown }>,
     spokeBeforeCall = false,
   ): Promise<void> {
+    // Bot audio messages so far: anything above this by the time a result is
+    // sent means the bot spoke while the tool ran.
+    const botAudioAtCall = botAudioMessagesRef.current;
     for (const call of calls) {
       const name = call.name ?? '';
       const args = (call.args ?? {}) as Record<string, unknown>;
@@ -1253,11 +1273,24 @@ export function useSession(options: UseSessionOptions): UseSessionReturn {
         console.log(`[Session] Skipping sendToolResponse for ${name} — ${cancelledByServer ? 'cancelled by the server' : 'turn was cancelled'}`);
         logTurnEvent('tool-response-skipped', `name=${name} (${cancelledByServer ? 'server cancelled' : 'turn cancelled'})`);
       } else {
+        // A bookkeeping result the app marked silent is taken without speech,
+        // provided the bot has said something (else it would go quiet).
+        const silent =
+          !!silentToolsRef.current?.includes(name) &&
+          getLiveModelInfo(activeModelRef.current)?.toolExecution === 'non-blocking-default' &&
+          (spokeBeforeCall || botAudioMessagesRef.current > botAudioAtCall);
         try {
           liveSessionRef.current?.sendToolResponse({
-            functionResponses: [{ id: call.id, name, response: { result } }],
+            functionResponses: [
+              {
+                id: call.id,
+                name,
+                response: { result },
+                ...(silent ? { scheduling: 'SILENT' as FunctionResponseScheduling } : {}),
+              },
+            ],
           });
-          logTurnEvent('tool-response-sent', `name=${name}`);
+          logTurnEvent('tool-response-sent', `name=${name}${silent ? ' scheduling=SILENT' : ''}`);
         } catch (err) {
           console.error(`[Session] sendToolResponse failed for ${name}:`, err);
           errorCountRef.current++;

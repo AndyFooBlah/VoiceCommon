@@ -4,6 +4,29 @@ All notable changes to `@andyfooblah/voice-common`. Entries before 0.14.0 were
 reconstructed from git history; where interim work shipped without a version
 bump it is folded into the next released version.
 
+## 0.17.1 (2026-12-21)
+
+**Bookkeeping tools no longer make the bot greet twice.** New option, no behaviour change unless you use
+it; apps on `^0.17.0` pick it up with a reinstall.
+
+On `gemini-live-1` and `gemini-3.8-live` tool calls are asynchronous, and every tool result makes the
+model speak again. In BiographyBot's live tests the bot called a bookkeeping tool
+(`updateQuestionStatus`) in the middle of its greeting, finished the sentence, and then greeted the
+storyteller a second time when the result arrived: 1 in 25 live greetings (LegacyBot#232).
+
+- **`useSession({ silentTools: [...] })`** lists tools whose results the bot should not talk about.
+  Their results are sent with `scheduling: SILENT`, which the model takes without speaking.
+- **Guard against dead air:** a listed tool's result goes silent only when the bot has spoken since
+  the turn that issued the call began, either before the call or while the tool ran. A listed tool
+  called instead of speaking is answered normally, so the bot always says something.
+- Models that do not accept `scheduling` (the 3.1 preview, the 3.8 extended-thinking model) never get it.
+
+Do not list a tool whose result the bot should report to the user (a lookup or a search): after a
+filler such as "let me check", a silent result would never be spoken.
+
+Five replay tests cover it on recorded traces. The provider side is covered by the existing
+`silent-tool-response` contract canary, which passed on `gemini-live-1` in the 0.17.0 live run.
+
 ## 0.17.0 (2026-12-21)
 
 **The default Live model is now `gemini-live-1`.** Google released Gemini Live 1 on 2026-12-16 as its

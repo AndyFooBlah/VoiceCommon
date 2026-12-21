@@ -507,6 +507,43 @@ describe('barge-in while a tool is pending', () => {
 });
 
 // ---------------------------------------------------------------------------
+// silentTools: bookkeeping results are taken without speech (LegacyBot#232)
+// ---------------------------------------------------------------------------
+
+describe('silentTools', () => {
+  const responseFor = (result: ReplayResult) => result.toolResponses[0].payload.functionResponses[0];
+
+  it(`${LIVE}: a listed tool called after the bot spoke is answered SILENT`, async () => {
+    // The filler "let me check" is heard before the call, so a further spoken
+    // turn about the result is what produced the double greeting.
+    const result = await replay('filler-tool-reply', LIVE, { hookOptions: { silentTools: ['getWeather'] } });
+    expect(result.errors).toEqual([]);
+    expect(result.toolResponses).toHaveLength(1);
+    expect(responseFor(result)).toMatchObject({ name: 'getWeather', scheduling: 'SILENT' });
+  });
+
+  it(`${LIVE}: a listed tool called INSTEAD of speaking is answered normally, so the bot is not left silent`, async () => {
+    // tool-reply: the call is the first thing the model does, and no audio
+    // arrives before the result is sent.
+    const result = await replay('tool-reply', LIVE, { hookOptions: { silentTools: ['getWeather'] } });
+    expect(result.toolResponses).toHaveLength(1);
+    expect(responseFor(result).scheduling).toBeUndefined();
+  });
+
+  it(`${LIVE}: a tool that is not listed keeps the default scheduling`, async () => {
+    const result = await replay('filler-tool-reply', LIVE, { hookOptions: { silentTools: ['recordFact'] } });
+    expect(responseFor(result).scheduling).toBeUndefined();
+  });
+
+  it.each([LEGACY, EXTENDED])('%s: never sends scheduling (the model does not accept it)', async (model) => {
+    const scenario = model === EXTENDED ? 'tool-reply' : 'filler-tool-reply';
+    const result = await replay(scenario, model, { hookOptions: { silentTools: ['getWeather'] } });
+    expect(result.toolResponses).toHaveLength(1);
+    expect(responseFor(result).scheduling).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // endSession: the session ends only after the goodbye has finished playing
 // ---------------------------------------------------------------------------
 
