@@ -152,7 +152,7 @@ export function buildLiveConnectConfig(params: BuildLiveConnectConfigParams): Li
     responseModalities: [Modality.AUDIO],
     inputAudioTranscription: {},
     outputAudioTranscription: {},
-    // Left out entirely when the model rejects the field (gemini-3.8-live).
+    // Left out entirely when the model rejects the field (the legacy 3.8 model does).
     ...(thinkingConfig ? { thinkingConfig } : {}),
     ...(functionDeclarations.length > 0 ? { tools: [{ functionDeclarations }] } : {}),
     // Turn detection. In manual mode the server's automatic VAD is disabled

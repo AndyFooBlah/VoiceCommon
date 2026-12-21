@@ -1352,15 +1352,15 @@ describe('manualTurnControl', () => {
 
 // ---------------------------------------------------------------------------
 describe('liveModel / thinkingLevel', () => {
-  it('defaults to gemini-3.8-live and omits thinkingConfig (auto)', async () => {
+  it('defaults to gemini-live-1 and sends thinkingConfig MINIMAL (auto)', async () => {
     const { result } = renderSession({});
     await startSession(result);
 
     const callArgs = mockLiveConnect.mock.calls[0][0];
     expect(callArgs.model).toBe(DEFAULT_LIVE_MODEL);
-    expect(callArgs.model).toBe('gemini-3.8-live');
-    // gemini-3.8-live closes the socket with 1007 if thinkingConfig is present.
-    expect('thinkingConfig' in callArgs.config).toBe(false);
+    expect(callArgs.model).toBe('gemini-live-1');
+    // gemini-live-1 accepts thinkingLevel; 'auto' resolves to MINIMAL (the server default).
+    expect(callArgs.config.thinkingConfig).toEqual({ thinkingLevel: 'MINIMAL' });
   });
 
   it('passes exactly buildLiveConnectConfig output to live.connect for the default', async () => {

@@ -122,7 +122,7 @@ describe('no retired model ids in shipping source', () => {
         file: 'src/hooks/useSession.ts',
         line: 10,
         id: 'gemini-3.1-flash-live-preview',
-        problem: 'legacy Live model (replacement: gemini-3.8-live)',
+        problem: 'legacy Live model (replacement: gemini-live-1)',
       },
     ]);
   });
@@ -140,7 +140,8 @@ describe('no retired model ids in shipping source', () => {
   });
 
   it('allows current Live models and verified non-Live models, and ignores non-model words', () => {
-    expect(classify('src/a.ts', 1, "'gemini-3.8-live' 'gemini-3.8-live-extended-thinking' gemini-3.8-live.")).toEqual([]);
+    expect(classify('src/a.ts', 1, "'gemini-live-1' gemini-live-1.")).toEqual([]);
+    expect(classify('src/a.ts', 1, "'gemini-3.8-live'")[0].problem).toBe('legacy Live model (replacement: gemini-live-1)');
     expect(classify('scripts/x.mjs', 1, "const TTS_MODEL = 'gemini-3.8-flash-tts';")).toEqual([]);
     expect(classify('src/a.ts', 1, 'see ai.google.dev/gemini-api/docs and gemini-live-api-dev')).toEqual([
       // "gemini-live-api-dev" looks like a model id; it must be reported, not skipped silently.

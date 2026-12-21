@@ -49,6 +49,8 @@ describe('buildLiveConnectConfig: defaults', () => {
       responseModalities: [Modality.AUDIO],
       inputAudioTranscription: {},
       outputAudioTranscription: {},
+      // gemini-live-1 (the default) accepts thinking; 'auto' resolves to MINIMAL.
+      thinkingConfig: { thinkingLevel: 'MINIMAL' },
       tools: [{ functionDeclarations: [endSessionTool()] }],
       realtimeInputConfig: {
         automaticActivityDetection: {
@@ -63,8 +65,8 @@ describe('buildLiveConnectConfig: defaults', () => {
 
   it('resolves the model to DEFAULT_LIVE_MODEL when none is given', () => {
     expect(resolveLiveModel()).toBe(DEFAULT_LIVE_MODEL);
-    expect(resolveLiveModel(undefined)).toBe('gemini-3.8-live');
-    expect(resolveLiveModel(null)).toBe('gemini-3.8-live');
+    expect(resolveLiveModel(undefined)).toBe('gemini-live-1');
+    expect(resolveLiveModel(null)).toBe('gemini-live-1');
     expect(resolveLiveModel('gemini-3.8-live-extended-thinking')).toBe('gemini-3.8-live-extended-thinking');
   });
 
@@ -90,7 +92,8 @@ describe('buildLiveConnectConfig: defaults', () => {
 
 describe('buildLiveConnectConfig: thinking', () => {
   const cases: Array<[model: string | undefined, thinking: Parameters<typeof buildLiveConnectConfig>[0]['thinkingLevel'], expected: unknown]> = [
-    [undefined, undefined, undefined],
+    // No model → DEFAULT_LIVE_MODEL (gemini-live-1); 'auto' resolves to MINIMAL.
+    [undefined, undefined, { thinkingLevel: 'MINIMAL' }],
     ['gemini-3.8-live', 'auto', undefined],
     ['gemini-3.8-live', 'none', undefined],
     ['gemini-3.8-live-extended-thinking', undefined, { thinkingLevel: 'LOW' }],

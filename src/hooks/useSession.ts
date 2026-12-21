@@ -64,7 +64,7 @@ import {
 } from '../services/storage';
 
 /**
- * Default Gemini Live model (`gemini-3.8-live` since 0.16.0). Defined in the
+ * Default Gemini Live model (`gemini-live-1` since 0.17.0). Defined in the
  * model registry, `services/liveModels.ts`, and re-exported here for
  * backwards compatibility. Override per app with `UseSessionOptions.liveModel`.
  */
@@ -177,8 +177,8 @@ export interface UseSessionOptions {
   /** Called when bot audio starts or stops playing (for UI feedback). */
   onBotSpeaking?: (speaking: boolean) => void;
   /**
-   * Called when the model reports a change of `interactionStatus`. Only
-   * `gemini-3.8-live-extended-thinking` reports it today: `'IN_PROGRESS'`
+   * Called when the model reports a change of `interactionStatus`. Only the
+   * legacy 3.8 extended-thinking model reports it today: `'IN_PROGRESS'`
    * while it is still reasoning or waiting on a tool (it may have spoken a
    * filler sentence and sent `turnComplete` already), `'IDLE'` when the whole
    * exchange is finished. Use it for a "thinking" indicator. Never called for
@@ -234,17 +234,17 @@ export interface UseSessionOptions {
   manualTurnControl?: boolean;
   /**
    * Gemini Live model id. Defaults to {@link DEFAULT_LIVE_MODEL}
-   * (`gemini-3.8-live`). Known models and their constraints are listed in the
+   * (`gemini-live-1`). Known models and their constraints are listed in the
    * exported `LIVE_MODELS` registry. A model the registry marks shut down
    * fails at start with a clear error instead of a dead socket.
    */
   liveModel?: string;
   /**
    * Thinking level. Defaults to `'auto'`, which derives the right
-   * `thinkingConfig` from the model: omitted for `gemini-3.8-live` (which
-   * rejects the field), LOW for `gemini-3.8-live-extended-thinking` (which
-   * requires one and rejects MINIMAL), omitted for model ids the registry
-   * does not know. `'none'` omits the field; an explicit `ThinkingLevel` is
+   * `thinkingConfig` from the model: MINIMAL for `gemini-live-1` (the
+   * default, and the server's own default), omitted for a model that rejects
+   * the field, LOW for a model that requires one and rejects MINIMAL, omitted
+   * for model ids the registry does not know (see `LIVE_MODELS`). `'none'` omits the field; an explicit `ThinkingLevel` is
    * sent as `thinkingConfig.thinkingLevel`.
    *
    * An explicit value the registry knows the model rejects fails the session
@@ -1035,7 +1035,7 @@ export function useSession(options: UseSessionOptions): UseSessionReturn {
     // Turn complete — flush to transcript and run repetition detection.
     //
     // NOTE: this does not always mean "the bot has finished answering". With
-    // asynchronous function calling (the gemini-3.8-live default) the turn
+    // asynchronous function calling (the gemini-live-1 default) the turn
     // that issues a tool call completes at once, and the spoken reply to the
     // tool result arrives afterwards as a further turn. So nothing here may
     // assume the exchange is over: it only closes the transcript entry for
@@ -1050,7 +1050,7 @@ export function useSession(options: UseSessionOptions): UseSessionReturn {
       markBotSilentIfFinished();
     }
 
-    // interactionStatus (gemini-3.8-live-extended-thinking): IN_PROGRESS while
+    // interactionStatus (the legacy 3.8 extended-thinking model): IN_PROGRESS while
     // the model is still reasoning or waiting on a tool, even after a
     // turnComplete; IDLE when the whole exchange is done. It arrives inside
     // serverContent today; the provider docs also show it at the top level.

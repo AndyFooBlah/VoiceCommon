@@ -32,6 +32,7 @@ import {
 } from '../../services/liveModels';
 import type { ThinkingRequest } from '../../services/liveModels';
 
+const LIVE1 = 'gemini-live-1';
 const LIVE = 'gemini-3.8-live';
 const EXTENDED = 'gemini-3.8-live-extended-thinking';
 const LEGACY = 'gemini-3.1-flash-live-preview';
@@ -43,13 +44,21 @@ const level = (l: string): Expected => ({ config: { thinkingLevel: l } });
 
 // model x request -> exact outcome. Measured against the live API 2026-11-15.
 const TABLE: Array<[model: string, requested: ThinkingRequest, expected: Expected]> = [
+  // gemini-live-1 accepts everything, including omission; 'auto' sends MINIMAL.
+  [LIVE1, 'auto', level('MINIMAL')],
+  [LIVE1, 'none', omit],
+  [LIVE1, 'MINIMAL', level('MINIMAL')],
+  [LIVE1, 'LOW', level('LOW')],
+  [LIVE1, 'MEDIUM', level('MEDIUM')],
+  [LIVE1, 'HIGH', level('HIGH')],
+
   // gemini-3.8-live rejects every thinking level.
   [LIVE, 'auto', omit],
   [LIVE, 'none', omit],
   [LIVE, 'MINIMAL', { error: [/'gemini-3\.8-live'/, /'MINIMAL'/, /does not accept a thinking level/, /Fix: remove thinkingLevel, or pass 'auto' or 'none'/] }],
   [LIVE, 'LOW', { error: [/'gemini-3\.8-live'/, /'LOW'/, /1007/] }],
   [LIVE, 'MEDIUM', { error: [/'gemini-3\.8-live'/, /'MEDIUM'/, /1007/] }],
-  [LIVE, 'HIGH', { error: [/'gemini-3\.8-live'/, /'HIGH'/, /gemini-3\.8-live-extended-thinking/] }],
+  [LIVE, 'HIGH', { error: [/'gemini-3\.8-live'/, /'HIGH'/, /use 'gemini-live-1'/] }],
 
   // gemini-3.8-live-extended-thinking requires a level and rejects MINIMAL.
   [EXTENDED, 'auto', level('LOW')],
@@ -136,15 +145,17 @@ describe('resolveThinkingConfig: model ids the registry does not know', () => {
 });
 
 describe('registry', () => {
-  it('DEFAULT_LIVE_MODEL is gemini-3.8-live, a current model', () => {
-    expect(DEFAULT_LIVE_MODEL).toBe('gemini-3.8-live');
+  it('DEFAULT_LIVE_MODEL is gemini-live-1, a current model', () => {
+    expect(DEFAULT_LIVE_MODEL).toBe('gemini-live-1');
     expect(getLiveModelInfo(DEFAULT_LIVE_MODEL)?.status).toBe('current');
     expect(currentLiveModelIds()).toContain(DEFAULT_LIVE_MODEL);
   });
 
-  it('lists the two current models and nothing legacy as current', () => {
-    expect(currentLiveModelIds().sort()).toEqual([LIVE, EXTENDED].sort());
-    expect(getLiveModelInfo(LEGACY)?.status).toBe('legacy');
+  it('lists gemini-live-1 as the only current model; the 3.8 models are legacy', () => {
+    expect(currentLiveModelIds()).toEqual([LIVE1]);
+    for (const id of [LIVE, EXTENDED, LEGACY]) {
+      expect(getLiveModelInfo(id)).toMatchObject({ status: 'legacy', replacement: LIVE1 });
+    }
   });
 
   it.each(Object.values(LIVE_MODELS))('$id is internally consistent', (info) => {
@@ -182,6 +193,7 @@ describe('registry', () => {
         .map((m) => [m.id, [m.toolExecution, m.toolCallEndsTurnEarly, m.idleSignal]]),
     );
     expect(facts).toEqual({
+      'gemini-live-1': ['non-blocking-default', true, 'turnComplete'],
       'gemini-3.8-live': ['non-blocking-default', true, 'turnComplete'],
       'gemini-3.8-live-extended-thinking': ['non-blocking-only', false, 'interactionStatus'],
       'gemini-3.1-flash-live-preview': ['blocking-only', false, 'turnComplete'],
@@ -211,7 +223,7 @@ describe('assertLiveModelUsable', () => {
   it('throws an actionable error for a shut-down model', () => {
     expect(() => assertLiveModelUsable('gemini-2.0-flash-live-001')).toThrow(LiveConfigError);
     expect(() => assertLiveModelUsable('gemini-2.0-flash-live-001')).toThrow(
-      /'gemini-2\.0-flash-live-001' was shut down on 2025-12-09.*Fix: use 'gemini-3\.8-live'/,
+      /'gemini-2\.0-flash-live-001' was shut down on 2025-12-09.*Fix: use 'gemini-live-1'/,
     );
   });
 });

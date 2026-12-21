@@ -32,6 +32,7 @@ import {
   canaryThinkingContract,
   canaryToolBehaviorContract,
   canaryToolCallOrdering,
+  checkModelListed,
   checkSetupAccepted,
   checkTextTurn,
   checkToolRoundTrip,
@@ -60,14 +61,30 @@ const fake = vi.hoisted(() => ({
   clients: [] as any[],
   servers: [] as any[],
   onConnect: null as null | ((server: any) => void),
+  /** What `models.list` enumerates. */
+  listed: [] as Array<{ name: string; supportedActions?: string[] }>,
+  /** What `models.get` resolves, by bare id; anything else 404s. */
+  gettable: {} as Record<string, { name: string; supportedActions?: string[] }>,
 }));
 
 vi.mock('@google/genai', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@google/genai')>();
   class FakeGoogleGenAI {
     live: any;
+    models: any;
     constructor(options: any) {
       fake.clients.push(options);
+      this.models = {
+        list: async () =>
+          (async function* () {
+            for (const m of fake.listed) yield m;
+          })(),
+        get: async ({ model }: { model: string }) => {
+          const hit = fake.gettable[model.replace(/^models\//, '')];
+          if (!hit) throw new Error(`{"error":{"code":404,"message":"Model is not found: models/${model}"}}`);
+          return hit;
+        },
+      };
       this.live = {
         connect: (params: any) =>
           new Promise((resolve) => {
@@ -115,7 +132,9 @@ const audioPart = (bytes: number) => ({
   serverContent: { modelTurn: { parts: [{ inlineData: { data: Buffer.alloc(bytes).toString('base64') } }] } },
 });
 const KEY = 'test-key-not-a-real-credential';
-const CONFIG = buildLiveConnectConfig({ systemInstruction: 'test' });
+// A gemini-3.8-live config (thinking omitted), matching the model paired with it
+// in the checks below. The default model (gemini-live-1) now sends MINIMAL.
+const CONFIG = buildLiveConnectConfig({ systemInstruction: 'test', model: 'gemini-3.8-live' });
 
 function lastServer(): FakeServer {
   return fake.servers[fake.servers.length - 1];
@@ -145,6 +164,8 @@ beforeEach(() => {
   fake.clients.length = 0;
   fake.servers.length = 0;
   fake.onConnect = null;
+  fake.listed = [];
+  fake.gettable = {};
 });
 
 // ---------------------------------------------------------------------------
@@ -647,6 +668,47 @@ describe('silent tool response canary', () => {
 });
 
 // ---------------------------------------------------------------------------
+// model-listed
+// ---------------------------------------------------------------------------
+
+describe('checkModelListed', () => {
+  it('passes when models.list enumerates the id with bidiGenerateContent', async () => {
+    fake.listed = [{ name: 'models/gemini-3.8-live', supportedActions: ['bidiGenerateContent'] }];
+    const result = await checkModelListed(KEY, 'gemini-3.8-live');
+    expect(result).toMatchObject({ name: 'model-listed', pass: true, status: 'pass' });
+    // @google/genai 3.x defaults to v1, where the Live models 404: the catalogue calls must pin v1beta.
+    expect(fake.clients).toEqual([{ apiKey: KEY, httpOptions: { apiVersion: 'v1beta' } }]);
+  });
+
+  it('warns (still passing) when the id is not enumerated but models.get resolves it', async () => {
+    // Measured 2026-12-21: gemini-live-1 resolves and connects, but models.list
+    // omits it and its resource declares no supportedActions.
+    fake.listed = [{ name: 'models/gemini-4-live', supportedActions: ['bidiGenerateContent'] }];
+    fake.gettable = { 'gemini-live-1': { name: 'models/gemini-live-1' } };
+    const result = await checkModelListed(KEY, 'gemini-live-1');
+    expect(result).toMatchObject({ pass: true, status: 'warn' });
+    expect(result.detail).toMatch(/resolves via models\.get/);
+    expect(result.detail).toMatch(/supportedActions: none declared/);
+    expect(result.metrics).toMatchObject({ resolvedByGet: 'yes', registryStatus: 'current' });
+  });
+
+  it('fails when the id is neither enumerated nor resolvable (retired or mistyped)', async () => {
+    fake.listed = [{ name: 'models/gemini-4-live', supportedActions: ['bidiGenerateContent'] }];
+    const result = await checkModelListed(KEY, 'gemini-live-typo');
+    expect(result).toMatchObject({ pass: false, status: 'fail' });
+    expect(result.detail).toMatch(/neither listed .* nor resolvable via models\.get/);
+    expect(result.detail).toContain('gemini-4-live');
+    expect(result.detail).not.toContain(KEY);
+  });
+
+  it('ignores enumerated models that are not Live models', async () => {
+    fake.listed = [{ name: 'models/gemini-3.8-live', supportedActions: ['generateContent'] }];
+    const result = await checkModelListed(KEY, 'gemini-3.8-live');
+    expect(result.status).toBe('fail');
+  });
+});
+
+// ---------------------------------------------------------------------------
 // runLiveConformance
 // ---------------------------------------------------------------------------
 
@@ -659,7 +721,7 @@ describe('runLiveConformance', () => {
       endOfSpeechSensitivity: 'LOW',
       endOfSpeechSilenceMs: 2500,
     });
-    expect(built.model).toBe('gemini-3.8-live');
+    expect(built.model).toBe('gemini-live-1');
     expect(built.config).toEqual(
       buildLiveConnectConfig({
         systemInstruction: profile.systemInstruction,
@@ -683,11 +745,11 @@ describe('runLiveConformance', () => {
       onResult: (r) => seen.push(r.name),
     });
     expect(seen).toEqual(['setup', 'text-turn', 'context-compression']);
-    expect(report).toMatchObject({ profile: 'demo-app', model: 'gemini-3.8-live', ok: true });
+    expect(report).toMatchObject({ profile: 'demo-app', model: 'gemini-live-1', ok: true });
     expect(report.counts).toEqual({ pass: 3, warn: 0, skipped: 0, fail: 0, 'contract-changed': 0 });
     expect(() => assertLiveConformance(report)).not.toThrow();
     const text = formatLiveConformanceReport(report);
-    expect(text).toContain('Live conformance: demo-app on gemini-3.8-live');
+    expect(text).toContain('Live conformance: demo-app on gemini-live-1');
     expect(text).toContain('OK: 3 passed');
     expect(text).not.toContain(KEY);
   });

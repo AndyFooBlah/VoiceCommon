@@ -4,6 +4,50 @@ All notable changes to `@andyfooblah/voice-common`. Entries before 0.14.0 were
 reconstructed from git history; where interim work shipped without a version
 bump it is folded into the next released version.
 
+## 0.17.0 (2026-12-21)
+
+**The default Live model is now `gemini-live-1`.** Google released Gemini Live 1 on 2026-12-16 as its
+production Live model and now labels `gemini-3.8-live` "previous-generation". This is a minor
+version because the default changes what a session sends: apps on `^0.16.x` stay on 0.16 until they
+bump, so no app switches models without a deliberate upgrade.
+
+- **`DEFAULT_LIVE_MODEL` is `gemini-live-1`.** `thinkingLevel: 'auto'` now sends
+  `thinkingConfig: { thinkingLevel: 'MINIMAL' }`, which is the server default for this model; with
+  `gemini-3.8-live` the field was omitted. Explicit `LOW`, `MEDIUM` and `HIGH` are accepted, so the
+  default model now covers what `gemini-3.8-live-extended-thinking` was for.
+- **Registry statuses follow the provider.** `gemini-3.8-live` and `gemini-3.8-live-extended-thinking`
+  are now `legacy` with replacement `gemini-live-1`, as are the other legacy and shut-down entries.
+  `legacy` is informational: it never blocks a session, and apps that pin a 3.8 model keep working.
+  The `LiveConfigError` for a thinking level on `gemini-3.8-live` now points at `gemini-live-1`, which
+  accepts LOW, MEDIUM and HIGH, instead of at the extended-thinking model. The contract canaries still
+  run against every model that has not been shut down, so the 3.8 models keep their live coverage.
+- **`checkModelListed` warns instead of failing** when `models.list` does not enumerate an id that
+  `models.get` resolves. On 2026-12-21 `gemini-live-1` connected and passed every other check, but
+  `models.list` left it out and its model resource declares no `supportedActions`. A retired or
+  mistyped id still fails, because `models.get` cannot resolve it either.
+
+- **`@google/genai` 3.x is now in the peer range** (`^2.0.0 || ^3.0.0`). The library has been tested
+  on 3.x since Dependabot moved the dev dependency, but the peer range still said `^2.0.0`. Both
+  majors pass the offline and live suites.
+- **The test kit pins `v1beta` for model-catalogue calls** (`models.list`, `models.get`, used by
+  `model-listed` and `registry-freshness`). SDK 3.x defaults to `v1`, where the Live models are not
+  served, so on 3.x these checks would have reported a real model as missing.
+
+What was measured against the live API for `gemini-live-1`, recorded in the registry: it serves on
+`v1alpha` and `v1beta`; output is audio only; tool calls are asynchronous by default, and the calling
+turn completes at once; server VAD honours `silenceDurationMs` (a 3000 ms setting waits through a
+2.5 s pause). The offline suite passes (408 tests), and so does the full live suite (52 tests).
+
+One behaviour to know about: in one full live run, `gemini-live-1` once transcribed a spoken question
+correctly and then completed the turn about 5 seconds later without any audio, so the user would hear
+nothing. That happened once in roughly 13 spoken questions; the suite's single retry answered all
+three times in about 0.9 s. It is recorded in the registry notes. Apps may want a fallback for a turn
+that completes with no bot audio.
+
+Upgrading: bump to `^0.17.0`. If your app passes `liveModel: 'gemini-3.8-live'` explicitly, remove
+it to get the new default, or keep it to stay on 3.8. If your app passes
+`thinkingLevel: 'none'`, that still omits the field on any model.
+
 ## 0.16.2 (2026-11-19)
 
 **A session no longer outlives its screen.** One behaviour change, no API change; apps on `^0.16.0`

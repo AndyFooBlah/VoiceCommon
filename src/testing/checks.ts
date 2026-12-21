@@ -455,7 +455,7 @@ export function checkToolRoundTrip(
     const audioBeforeResponse = session.audioBytes(since);
     const afterResponse = session.mark();
     session.respondToTool(wanted, active.result ?? 'ok');
-    // With asynchronous function calling (the gemini-3.8-live default) the
+    // With asynchronous function calling (the gemini-live-1 default) the
     // turn that issued the call ends at once: generationComplete and
     // turnComplete arrive right after the toolCall, BEFORE the spoken reply
     // to the tool result. So the reply's turnComplete is the first one after
@@ -1104,8 +1104,20 @@ export function canarySilentToolResponse(
 // (11) Model listed
 // ---------------------------------------------------------------------------
 
+/**
+ * API version for the model-catalogue calls (`models.list`, `models.get`).
+ * Pinned because @google/genai 3.x defaults to `v1`, where the Live models are
+ * not served (gemini-live-1 returns 404 there, measured 2026-12-21); 2.x
+ * defaulted to `v1beta`, which is what every earlier measurement used.
+ */
+const MODEL_CATALOGUE_API_VERSION = 'v1beta';
+
+function catalogueClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({ apiKey, httpOptions: { apiVersion: MODEL_CATALOGUE_API_VERSION } });
+}
+
 async function listBidiModels(apiKey: string): Promise<string[]> {
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = catalogueClient(apiKey);
   const pager = await ai.models.list({ config: { pageSize: 200 } });
   const ids: string[] = [];
   for await (const model of pager) {
@@ -1116,21 +1128,47 @@ async function listBidiModels(apiKey: string): Promise<string[]> {
   return ids;
 }
 
-/** The model appears in `models.list` and supports `bidiGenerateContent`. */
+/**
+ * The model exists and is a Live model.
+ *
+ * `pass`: `models.list` enumerates it with `bidiGenerateContent`.
+ * `warn`: it is not enumerated, but `models.get` resolves the id. Measured
+ *         2026-12-21: `gemini-live-1` (the default) resolves and connects over
+ *         BidiGenerateContent, yet is absent from `models.list` and declares no
+ *         `supportedActions`. The `setup` check is the authority on whether a
+ *         session connects.
+ * `fail`: `models.get` cannot resolve the id either (retired or mistyped).
+ */
 export function checkModelListed(apiKey: string, model: string): Promise<LiveCheckResult> {
   return runCheck('model-listed', apiKey, async () => {
     const bidi = await listBidiModels(apiKey);
     const id = model.replace(/^models\//, '');
     const info = getLiveModelInfo(id);
     const metrics = { bidiModelsListed: bidi.length, registryStatus: info?.status ?? 'unknown' };
-    if (!bidi.includes(id)) {
+    if (bidi.includes(id)) {
+      return { status: 'pass', detail: `'${id}' is listed with bidiGenerateContent`, metrics };
+    }
+    let resolved: { name?: string; supportedActions?: string[] } | null;
+    try {
+      resolved = await catalogueClient(apiKey).models.get({ model: id });
+    } catch {
+      resolved = null;
+    }
+    if (resolved?.name) {
+      const actions = resolved.supportedActions?.length ? resolved.supportedActions.join(',') : 'none declared';
       return {
-        status: 'fail',
-        detail: `'${id}' is not listed with bidiGenerateContent support (listed: ${bidi.join(', ')})`,
-        metrics,
+        status: 'warn',
+        detail:
+          `'${id}' resolves via models.get but models.list does not enumerate it with bidiGenerateContent ` +
+          `(supportedActions: ${actions}). The setup check decides whether it connects.`,
+        metrics: { ...metrics, resolvedByGet: 'yes' },
       };
     }
-    return { status: 'pass', detail: `'${id}' is listed with bidiGenerateContent`, metrics };
+    return {
+      status: 'fail',
+      detail: `'${id}' is neither listed with bidiGenerateContent nor resolvable via models.get (listed: ${bidi.join(', ')})`,
+      metrics: { ...metrics, resolvedByGet: 'no' },
+    };
   });
 }
 

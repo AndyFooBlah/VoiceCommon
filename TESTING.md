@@ -94,7 +94,7 @@ browser code: it takes a long-lived API key at runtime.
 const report = await runLiveConformance(
   {
     name: 'my-app',
-    model: 'gemini-3.8-live',            // default: DEFAULT_LIVE_MODEL
+    model: 'gemini-live-1',              // default: DEFAULT_LIVE_MODEL
     thinkingLevel: 'auto',               // default
     systemInstruction: realInstruction,  // the app's real one
     tools: realTools,                    // the app's real declarations (without endSession)

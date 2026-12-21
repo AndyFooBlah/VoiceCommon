@@ -109,12 +109,13 @@ sessions/{userId}/{sessionId}.webm    # Mixed session audio (WebM/Opus 128kbps)
 
 #### Live model selection
 
-The model defaults to `DEFAULT_LIVE_MODEL` (`gemini-3.8-live`) and `thinkingLevel` to `'auto'`. `src/services/liveModels.ts` is a pure registry of the known Live models: lifecycle status, release and shutdown dates, the `thinkingConfig` contract and how tool calls execute. `resolveThinkingConfig(model, requested)` turns `'auto'` into the right setup field:
+The model defaults to `DEFAULT_LIVE_MODEL` (`gemini-live-1`) and `thinkingLevel` to `'auto'`. `src/services/liveModels.ts` is a pure registry of the known Live models: lifecycle status, release and shutdown dates, the `thinkingConfig` contract and how tool calls execute. `resolveThinkingConfig(model, requested)` turns `'auto'` into the right setup field:
 
 | Model | Status | `thinkingConfig` contract | `'auto'` |
 |---|---|---|---|
-| `gemini-3.8-live` | current (default) | rejected for every level | omitted |
-| `gemini-3.8-live-extended-thinking` | current | required; MINIMAL rejected | LOW |
+| `gemini-live-1` | current (default) | optional; MINIMAL is the server default, XHIGH rejected | MINIMAL |
+| `gemini-3.8-live` | legacy (replacement `gemini-live-1`) | rejected for every level | omitted |
+| `gemini-3.8-live-extended-thinking` | legacy (replacement `gemini-live-1`) | required; MINIMAL rejected | LOW |
 | `gemini-3.1-flash-live-preview` | legacy | optional | MINIMAL |
 | unknown id | n/a | not known | omitted; an explicit level is passed through |
 

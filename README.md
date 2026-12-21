@@ -15,7 +15,7 @@ Knowledge tools (weather, maps, jokes, Wikipedia, date/time) are provided separa
 - **Session archival** — automatic recording of mixed user+bot audio to Cloud Storage (WebM/Opus), real-time transcript sync to Firestore
 - **Session resumption with continuous recording** — on unexpected disconnect (the Live API's ~10-min connection resets, transient errors), the session is resumed via Gemini session-resumption handles with full conversation context (no re-greeting). The archival recorder is never restarted, so the recording stays one continuous file. If resumption fails 3 times in a row — or the recorder itself fails — the session halts and finalizes the recording captured so far rather than continuing unrecorded (see `design.md` §3.4)
 - **Repetition detection** — detects near-duplicate bot turns and sends a recovery prompt to break the loop
-- **Live model registry with safe defaults** — sessions default to the current Live model (`gemini-3.8-live`), and a model/thinking-level combination the provider is known to reject fails with a clear error before connecting instead of a dead WebSocket
+- **Live model registry with safe defaults** — sessions default to the current Live model (`gemini-live-1`), and a model/thinking-level combination the provider is known to reject fails with a clear error before connecting instead of a dead WebSocket
 - **Live conformance kit** — a headless Node test kit (`@andyfooblah/voice-common/testing`) that checks an app's real Live configuration against the real Gemini Live API. See [TESTING.md](TESTING.md)
 - **Example application** — a working 3-page app (login, session history, new session) demonstrating the full framework
 
@@ -152,27 +152,29 @@ export async function mintGeminiLiveToken(apiKey: string) {
 
 ### Choosing a Live model
 
-By default a session uses `DEFAULT_LIVE_MODEL` (`gemini-3.8-live`) and `thinkingLevel: 'auto'`, which sends the right `thinkingConfig` for the model. Most apps should pass neither option.
+By default a session uses `DEFAULT_LIVE_MODEL` (`gemini-live-1`) and `thinkingLevel: 'auto'`, which sends the right `thinkingConfig` for the model. Most apps should pass neither option.
 
 ```typescript
 import { ThinkingLevel } from '@google/genai';
 import { useSession } from '@andyfooblah/voice-common';
 
-useSession({ userId, systemInstruction });                          // gemini-3.8-live
+useSession({ userId, systemInstruction });                          // gemini-live-1, 'auto' sends MINIMAL
 useSession({ userId, systemInstruction,
-             liveModel: 'gemini-3.8-live-extended-thinking' });     // 'auto' sends LOW
+             thinkingLevel: ThinkingLevel.HIGH });                  // more reasoning, same model
 useSession({ userId, systemInstruction,
-             liveModel: 'gemini-3.8-live-extended-thinking',
-             thinkingLevel: ThinkingLevel.HIGH });                  // explicit level
+             liveModel: 'gemini-3.8-live' });                       // previous generation, still served
 ```
 
 The Live models disagree about `thinkingConfig`, and the provider reports a mismatch by closing the WebSocket with code 1007 during setup, which looks like a connection fault:
 
 | Model | Status | `thinkingConfig` | `'auto'` sends |
 |---|---|---|---|
-| `gemini-3.8-live` | current, default | rejected (every level) | nothing |
-| `gemini-3.8-live-extended-thinking` | current | required; MINIMAL rejected | LOW |
-| `gemini-3.1-flash-live-preview` | legacy (replacement: `gemini-3.8-live`) | optional | MINIMAL |
+| `gemini-live-1` | current, default | optional; MINIMAL is the server default | MINIMAL |
+| `gemini-3.8-live` | legacy (replacement: `gemini-live-1`) | rejected (every level) | nothing |
+| `gemini-3.8-live-extended-thinking` | legacy (replacement: `gemini-live-1`) | required; MINIMAL rejected | LOW |
+| `gemini-3.1-flash-live-preview` | legacy (replacement: `gemini-live-1`) | optional | MINIMAL |
+
+The provider labels the two 3.8 models "previous-generation" and recommends Gemini Live 1. They are still served, and VoiceCommon still supports them; `legacy` never blocks a session.
 
 `LIVE_MODELS` is the registry behind this table (`src/services/liveModels.ts`). An explicit `thinkingLevel` the registry knows the model rejects fails the session start with a `LiveConfigError` that names the model, the value and the fix, before any connection is made. A model id the registry does not know is never blocked: `'auto'` omits the field and an explicit level is passed through.
 
@@ -294,7 +296,7 @@ import { useSession } from '@andyfooblah/voice-common';
 | `endOfSpeechSilenceMs` | `number` | No | How long a pause the user may take before their turn ends. In server-VAD mode maps to `automaticActivityDetection.silenceDurationMs`; in manual mode it's the client-side end-of-turn silence. |
 | `endOfSpeechSensitivity` | `'HIGH' \| 'LOW'` | No | Server-VAD end-of-speech eagerness. `'HIGH'` (default) ends turns quickly; `'LOW'` waits through longer pauses. Ignored in manual mode. |
 | `manualTurnControl` | `boolean` | No | When true, disable server VAD and drive turn boundaries with a client-side energy VAD (patient, and robust to room noise retriggering server VAD). Default false. |
-| `liveModel` | `string` | No | Gemini Live model id. Default `DEFAULT_LIVE_MODEL` (`'gemini-3.8-live'`). See "Choosing a Live model" |
+| `liveModel` | `string` | No | Gemini Live model id. Default `DEFAULT_LIVE_MODEL` (`'gemini-live-1'`). See "Choosing a Live model" |
 | `thinkingLevel` | `ThinkingLevel \| 'none' \| 'auto'` | No | Default `'auto'`: derived from the model. `'none'` omits `thinkingConfig`. An explicit level the model is known to reject fails the start with a `LiveConfigError` |
 | `liveApiVersion` | `string` | No | API version for the Live WebSocket. Default `LIVE_API_VERSION` (`'v1alpha'`) |
 | `sessionsCollection` | `string` | No | Firestore collection path for session documents. Default: `'sessions'`. For nested/scoped sessions, use a path like `'families/{familyId}/dossiers/{dossierId}/sessions'` |
