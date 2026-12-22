@@ -34,6 +34,20 @@ import { act, renderHook } from '@testing-library/react';
 import { vi } from 'vitest';
 import type { TranscriptEntry } from '../../types';
 
+/**
+ * The one application tool the traces were recorded with (WEATHER_TOOL in
+ * scripts/capture-live-traces.mjs). `endSession` is injected by the hook.
+ */
+export const REPLAY_WEATHER_TOOL = {
+  name: 'getWeather',
+  description: 'Get the current weather for a city.',
+  parameters: {
+    type: 'OBJECT',
+    properties: { city: { type: 'STRING', description: 'City name, e.g. "Paris".' } },
+    required: ['city'],
+  },
+};
+
 // ---------------------------------------------------------------------------
 // Trace fixtures
 // ---------------------------------------------------------------------------
@@ -74,6 +88,32 @@ export function listTraceFixtures(): string[] {
 
 export function loadTrace(scenario: string, model: string): LiveTraceFixture {
   return JSON.parse(fs.readFileSync(path.join(TRACE_DIR, `${scenario}.${model}.json`), 'utf8'));
+}
+
+/**
+ * A copy of a recorded trace in which the model wrote a tool's name
+ * differently: every call to `declared` arrives as `calledAs`.
+ *
+ * The Live model now and then prefixes a declared name (`thinker:getWeather`,
+ * about 1 conversation in 27 on gemini-live-1, VoiceCommon#96). That cannot be
+ * recorded on demand, so the replay derives it in memory from a real
+ * recording: only the call's name changes; every event, its timing and its
+ * order are the provider's. The committed trace files are not touched.
+ */
+export function withToolCalledAs(trace: LiveTraceFixture, declared: string, calledAs: string): LiveTraceFixture {
+  const copy: LiveTraceFixture = JSON.parse(JSON.stringify(trace));
+  let renamed = 0;
+  for (const event of copy.events) {
+    if (event.from !== 'server') continue;
+    for (const call of event.message.toolCall?.functionCalls ?? []) {
+      if (call.name === declared) {
+        call.name = calledAs;
+        renamed += 1;
+      }
+    }
+  }
+  if (renamed === 0) throw new Error(`trace has no call to '${declared}'`);
+  return copy;
 }
 
 /** Put real (silent) PCM back where the recorder kept only a byte count. */
@@ -266,6 +306,9 @@ export async function replayTrace(
       userId: 'user-1',
       systemInstruction: 'replay',
       liveModel: trace.meta.model,
+      // The declaration the recordings were made with: the hook resolves
+      // every tool call against the session's declared tools.
+      tools: [REPLAY_WEATHER_TOOL],
       onToolCall: (name: string, args: unknown) =>
         new Promise<string>((resolve) => {
           toolCallsSeen.push({ name, args, atMs: traceNow() });

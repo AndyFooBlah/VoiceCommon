@@ -22,7 +22,7 @@ No network and no key. They run on every push and pull request.
 |---|---|
 | `src/__tests__/services/liveModels.test.ts` | Table-driven: every known Live model x every thinking request (`auto`, `none`, MINIMAL, LOW, MEDIUM, HIGH) gives an exact `thinkingConfig` or an exact, actionable `LiveConfigError`. Unknown ids pass through. Registry invariants. |
 | `src/__tests__/services/liveConnectConfig.test.ts` | `buildLiveConnectConfig`: the exact default config, server VAD vs manual turn control, silence, sensitivity, `speechConfig`, resumption handle present and absent, tools including the injected `endSession`, and the errors it raises before connecting. |
-| `src/__tests__/hooks/useSession.test.ts` | The hook passes exactly the builder's output to `live.connect` for the default and for a customised session; the default model and `'auto'` thinking; a rejected combination fails before a token is minted; a setup the server rejects fails the start instead of hanging; the API-version pin; tool dispatch, cancellation, the greeting mute, ending a session. |
+| `src/__tests__/hooks/useSession.test.ts` | The hook passes exactly the builder's output to `live.connect` for the default and for a customised session; the default model and `'auto'` thinking; a rejected combination fails before a token is minted; a setup the server rejects fails the start instead of hanging; the API-version pin; tool dispatch, cancellation, the greeting mute, ending a session; a tool called under a prefixed name (`thinker:<tool>`) runs the declared tool, and no function response carries a malformed name. |
 | `src/__tests__/hooks/useSession.replay.test.ts` | **Replay tests.** Real event traces recorded from the Live API are fed through the hook's message handler on a virtual clock. See [Replay tests](#replay-tests-real-traces-offline). |
 | `src/__tests__/testing/liveKit.test.ts` | `LiveTestSession`, the checks and `runLiveConformance` against a scripted fake SDK: trace recording, rejected setup, timeouts, redaction, the "contract changed" verdict. |
 | `src/__tests__/testing/kitPure.test.ts` | Redaction, fuzzy text matching, PCM/WAV helpers, and the integrity of every committed speech fixture (checksum, format, size). |
@@ -61,6 +61,15 @@ order, no empty or doubled entry, rendered messages equal to persisted
 entries, every audio chunk routed to both speakers and recorder, the recorder
 never stopped or flushed by an event, and `onBotSpeaking` true exactly while
 audio is sounding.
+
+**A prefixed tool name.** The Live model sometimes writes a declared tool's
+name with a prefix (`thinker:getWeather`, about 1 conversation in 27 on
+`gemini-live-1`). That cannot be recorded on demand, so the replay derives it
+in memory from the recordings above (`withToolCalledAs` in the harness): only
+the call's name changes, and every event, its timing and its order stay the
+provider's. The committed trace files are not touched. These replays check
+that the declared tool runs, that the response carries the call's id and the
+declared name, and that the session reads exactly as it does for a plain call.
 
 **Rules.** Never edit a trace by hand, and never write one by hand to make a
 test pass. Re-record (`npm run build:lib`, then
@@ -157,6 +166,7 @@ taking `{ apiKey, model, config }`.
 | `registry-freshness` | `canaryRegistryFreshness` | Canary. No dialogue Live model is listed that the registry does not know (a `warn` usually means a newer model shipped). |
 | `tool-call-ordering` | `canaryToolCallOrdering` | Canary. The order of events around a tool call matches the registry: whether a `turnComplete` arrives between the `toolCall` and the spoken reply, whether calls are asynchronous, whether the model reports `interactionStatus` and ends on `IDLE`. This is the ordering the replay tests' recordings captured. |
 | `silent-tool-response` | `canarySilentToolResponse` | Canary. On a model with asynchronous-by-default calls, a tool response sent with `scheduling: SILENT` is not followed by speech. `useSession` relies on it when the bot calls `endSession` after saying goodbye. Skipped for other models. |
+| `tool-response-name` | `canaryToolResponseName` | Canary, two sessions. A tool response sent under a well-formed name that is not declared keeps the session open: `useSession` answers a call to an unknown tool that way. A response under `thinker:<tool>` is sent verbatim to record whether the provider still closes the session (1007) on a colon in the name; that half is reported, not required. |
 
 `DEFAULT_LIVE_CHECKS` is everything above the five canaries. The canaries are
 model-level rather than app-level, so they run only when named; this repo's
@@ -259,7 +269,7 @@ excluded from `npm test`.
 |---|---|
 | `defaultModel.live.test.ts` | Checks 1 to 13 for `DEFAULT_LIVE_MODEL` with the config `useSession` builds by default. |
 | `turnTakingMatrix.live.test.ts` | Spoken turn, patience, barge-in and latency for three presets: server VAD with defaults (CarBot, weatherbot-app), LOW end sensitivity with a 2500 ms silence (LegacyBot), and manual turn control. |
-| `contractCanaries.live.test.ts` | The thinking, tool-behaviour, tool-call-ordering and silent-response canaries for every measured model in the registry; the registry-freshness canary; proof that `thinkingLevel: 'auto'` gives a working session with a tool round trip on `gemini-3.8-live-extended-thinking` and on the legacy 3.1 preview; the four mint/connect API-version combinations for ephemeral tokens. |
+| `contractCanaries.live.test.ts` | The thinking, tool-behaviour, tool-call-ordering, silent-response and tool-response-name canaries for every measured model in the registry; the registry-freshness canary; proof that `thinkingLevel: 'auto'` gives a working session with a tool round trip on `gemini-3.8-live-extended-thinking` and on the legacy 3.1 preview; the four mint/connect API-version combinations for ephemeral tokens. |
 
 ### What the provider does today
 

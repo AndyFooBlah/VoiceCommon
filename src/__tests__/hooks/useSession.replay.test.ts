@@ -38,6 +38,7 @@ import {
   listTraceFixtures,
   loadTrace,
   replayTrace,
+  withToolCalledAs,
 } from './replayHarness';
 import type { LiveTraceFixture, ReplayOptions, ReplayResult, TraceClientEvent } from './replayHarness';
 
@@ -139,8 +140,12 @@ const EXTENDED = 'gemini-3.8-live-extended-thinking';
 const LEGACY = 'gemini-3.1-flash-live-preview';
 
 function replay(scenario: string, model: string, options: ReplayOptions = {}): Promise<ReplayResult> {
+  return replayOf(loadTrace(scenario, model), options);
+}
+
+function replayOf(trace: LiveTraceFixture, options: ReplayOptions = {}): Promise<ReplayResult> {
   return replayTrace(
-    loadTrace(scenario, model),
+    trace,
     {
       useSession,
       callbacks: h.callbacks,
@@ -541,6 +546,95 @@ describe('silentTools', () => {
     expect(result.toolResponses).toHaveLength(1);
     expect(responseFor(result).scheduling).toBeUndefined();
   });
+});
+
+// ---------------------------------------------------------------------------
+// A tool called under a prefixed name (VoiceCommon#96)
+//
+// The Live model sometimes writes a declared tool's name with a prefix,
+// `thinker:getWeather`. The hook used to echo that name in the function
+// response, and the provider closed the session with 1007. These replays run
+// real recordings in which only the call's name is rewritten (withToolCalledAs).
+// ---------------------------------------------------------------------------
+
+describe('a tool called under a prefixed name', () => {
+  const WEATHER = 'It is 18 degrees Celsius and sunny in Paris.';
+  const responsesOf = (result: ReplayResult) => result.toolResponses.map((r) => r.payload.functionResponses[0]);
+  /** What the session did, without the wall-clock detail that differs run to run. */
+  const record = (result: ReplayResult) => ({
+    transcript: result.transcript.map((e) => ({ role: e.role, text: e.text, toolName: e.toolName, toolResult: e.toolResult, atMs: e.atMs })),
+    toolResponses: result.toolResponses,
+    toolCallsSeen: result.toolCallsSeen,
+    botSpeaking: result.botSpeaking,
+    audioCutS: result.audioCutS,
+  });
+
+  it.each([LIVE, LEGACY, EXTENDED])(
+    '%s: thinker:getWeather runs getWeather, and the session reads exactly as if the name had been plain',
+    async (model) => {
+      const trace = loadTrace('tool-reply', model);
+      const plain = await replay('tool-reply', model);
+      h.liveSession.sendToolResponse.mockClear();
+      h.storage.syncTranscriptToFirestore.mockClear();
+      h.playback.current = createFakePlayback();
+      const prefixed = await replayOf(withToolCalledAs(trace, 'getWeather', 'thinker:getWeather'));
+      expectSoundRecord(prefixed);
+
+      // The app's tool ran once, under its declared name.
+      expect(prefixed.toolCallsSeen.map((c) => c.name)).toEqual(['getWeather']);
+      // One answer, to the call's own id, under the declared name: no colon.
+      expect(responsesOf(prefixed)).toEqual([
+        { id: clientEvent(trace, 'toolResponded').id, name: 'getWeather', response: { result: WEATHER } },
+      ]);
+      // Transcript, timing, speaking state and audio: identical to the plain call.
+      expect(record(prefixed)).toEqual(record(plain));
+    },
+  );
+
+  it(`${LIVE}: a prefixed call to a silent tool is still answered SILENT`, async () => {
+    const trace = withToolCalledAs(loadTrace('filler-tool-reply', LIVE), 'getWeather', 'thinker:getWeather');
+    const result = await replayOf(trace, { hookOptions: { silentTools: ['getWeather'] } });
+    expect(result.errors).toEqual([]);
+    expect(responsesOf(result)).toEqual([expect.objectContaining({ name: 'getWeather', scheduling: 'SILENT' })]);
+  });
+
+  it(`${LIVE}: thinker:endSession ends the session after the whole goodbye, answered under endSession`, async () => {
+    const trace = loadTrace('goodbye-end-session-silent', LIVE);
+    const result = await replayOf(withToolCalledAs(trace, 'endSession', 'thinker:endSession'), { stopOnEndRequest: true });
+    expect(result.errors).toEqual([]);
+    expect(responsesOf(result)).toEqual([
+      expect.objectContaining({ name: 'endSession', response: { result: 'ok' }, scheduling: 'SILENT' }),
+    ]);
+    expect(result.toolCallsSeen).toEqual([]); // never handed to the app
+    expect(result.endRequestedAtMs).not.toBeNull();
+    expect(result.endRequestedAtMs!).toBeGreaterThanOrEqual(result.audioDrainedAtMs);
+    expect(result.audioCutS).toBe(0);
+    expect(squash(result.transcript.slice(1).map((e) => e.text).join(''))).toBe(squash(spokenInTrace(trace)));
+  });
+
+  it.each([LIVE, LEGACY])(
+    '%s: a prefixed name that matches no declared tool is answered with an error, without a colon, and not dispatched',
+    async (model) => {
+      const trace = loadTrace('tool-reply', model);
+      const called = trace.events.find((e: any) => e.from === 'server' && e.message.toolCall)!;
+      const result = await replayOf(withToolCalledAs(trace, 'getWeather', 'thinker:getForecast'));
+      expect(result.errors).toEqual([]);
+      expect(result.toolCallsSeen).toEqual([]);
+      // Answered at once (there is no tool to wait for), by id, under a well-formed name.
+      expect(result.toolResponses).toHaveLength(1);
+      expect(result.toolResponses[0].atMs).toBe(called.t);
+      const [response] = responsesOf(result);
+      expect(response.id).toBe(clientEvent(trace, 'toolResponded').id);
+      expect(response.name).toBe('thinker_getForecast');
+      expect(response.response.result).toMatch(/^Tool error: no tool named "thinker:getForecast"/);
+      expect(response.response.result).toContain('getWeather, endSession');
+      expect(response.scheduling).toBeUndefined();
+      // The record shows the call as the model made it, then what the bot said.
+      expect(result.transcript[0]).toMatchObject({ role: 'tool', toolName: 'thinker:getForecast' });
+      expect(result.transcript[0].toolResult).toMatch(/^Tool error: /);
+      expect(result.everyChunkReachedRecorder).toBe(true);
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------

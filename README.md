@@ -286,7 +286,7 @@ import { useSession } from '@andyfooblah/voice-common';
 | `userId` | `string` | Yes | Firebase Auth UID of the session owner |
 | `systemInstruction` | `string` | Yes | Full system instruction string for Gemini |
 | `tools` | `FunctionDeclaration[]` | No | Tool declarations to register with Gemini |
-| `onToolCall` | `(name, args) => Promise<string>` | No | Called when Gemini invokes a tool; return value is sent as the tool result |
+| `onToolCall` | `(name, args) => Promise<string>` | No | Called when Gemini invokes a tool; return value is sent as the tool result. `name` is always a declared tool: a name the model wrote with a prefix (`thinker:getWeather`) is resolved to the declared tool first, and a call that matches no declared tool is answered with an error by the hook instead of being passed on (since 0.17.3) |
 | `silentTools` | `readonly string[]` | No | Bookkeeping tools whose results the bot should not talk about (for example a tool that records a fact). Their results are sent with `scheduling: SILENT` when the bot has already spoken in that exchange, which stops a mid-greeting bookkeeping call from causing a second greeting. A listed tool called instead of speaking is answered normally. Only models with asynchronous-by-default calls (`gemini-live-1`, `gemini-3.8-live`) accept it; others ignore it. |
 | `onSessionEndRequest` | `() => void` | No | Called when the bot has invoked the built-in `endSession` tool **and its goodbye has finished playing** (since 0.16.1; capped at 12 s). It is safe to call `stopSession()` straight from it |
 | `onSessionEnd` | `() => void` | No | Called after the session is fully finalized (audio uploaded, Firestore updated). Use for post-session analysis or state cleanup |

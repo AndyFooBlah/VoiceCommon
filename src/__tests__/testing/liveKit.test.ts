@@ -30,6 +30,7 @@ import {
   buildProfileConnectConfig,
   canarySilentToolResponse,
   canaryThinkingContract,
+  canaryToolResponseName,
   canaryToolBehaviorContract,
   canaryToolCallOrdering,
   checkModelListed,
@@ -306,6 +307,27 @@ describe('LiveTestSession trace and helpers', () => {
     await session.close();
   });
 
+  it('answers a tool call under a well-formed name, as the hook does; verbatimName sends it untouched', async () => {
+    const session = await LiveTestSession.connect({ apiKey: KEY, model: 'm', config: {} });
+    const server = lastServer();
+    // The model wrote the declared name with a prefix (VoiceCommon#96).
+    session.respondToTool({ id: 'call_1', name: 'thinker:getWeather' }, 'sunny');
+    session.respondToTool({ id: 'call_2', name: 'thinker:getWeather' }, 'sunny', { verbatimName: true });
+    session.respondToTool({ id: 'call_3', name: '' }, 'sunny');
+    const names = server.sent.map(([, payload]) => [payload.functionResponses[0].id, payload.functionResponses[0].name]);
+    expect(names).toEqual([
+      ['call_1', 'thinker_getWeather'],
+      ['call_2', 'thinker:getWeather'],
+      ['call_3', 'unknown_tool'],
+    ]);
+    // The trace records the name that was sent.
+    expect(session.events('sentToolResponse').map((e) => e.name)).toEqual([
+      'thinker_getWeather',
+      'thinker:getWeather',
+      'unknown_tool',
+    ]);
+  });
+
   it('streams PCM in 100 ms chunks of 16 kHz audio', async () => {
     const session = await LiveTestSession.connect({ apiKey: KEY, model: 'm', config: {} });
     const pcm = Buffer.alloc(8000, 7); // 250 ms
@@ -482,6 +504,31 @@ describe('checks', () => {
     expect(result.metrics).toMatchObject({ replyTurns: 1 });
     // It gave up after the quiet window, not the 30 s timeout.
     expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it('tool-round-trip: a call written as thinker:<tool> is the wanted call, answered without a colon', async () => {
+    fake.onConnect = (server) => {
+      server.accept();
+      server.onToolResponse = (payload: any) => {
+        // The real provider closes with 1007 on a colon in the response name.
+        if (payload.functionResponses[0].name.includes(':')) {
+          server.close(1007, 'Unsupported BidiGenerateContent field(s) for this model: tool_response.function_responses.name');
+          return;
+        }
+        server.emit(audioPart(4800));
+        server.emit({ serverContent: { outputTranscription: { text: 'The code word is marigold.' } } });
+        server.emit({ serverContent: { turnComplete: true } });
+      };
+      setTimeout(
+        () => server.emit({ toolCall: { functionCalls: [{ id: 'call_7', name: 'thinker:lookupConformanceCodeWord', args: {} }] } }),
+        5,
+      );
+    };
+    const result = await checkToolRoundTrip(target, undefined, { replyQuietMs: 100 });
+    expect(result).toMatchObject({ pass: true, status: 'pass' });
+    expect(result.metrics).toMatchObject({ otherToolsCalled: '' });
+    const response = lastServer().sent.find(([kind]) => kind === 'toolResponse')![1].functionResponses[0];
+    expect(response).toMatchObject({ id: 'call_7', name: 'thinker_lookupConformanceCodeWord' });
   });
 
   it('tool-round-trip: fails without connecting when the probed tool is not declared', async () => {
@@ -715,6 +762,62 @@ describe('silent tool response canary', () => {
       expect(fake.servers).toHaveLength(0);
     },
   );
+});
+
+describe('tool response name canary', () => {
+  const COLON_CLOSE = 'Unsupported BidiGenerateContent field(s) for this model: tool_response.function_responses.name';
+  /** A fake provider: calls the probe tool, then reacts to the response's name. */
+  function serverWithNameRule(rule: { colonCloses: boolean; undeclaredCloses?: boolean }) {
+    return (server: any) => {
+      server.accept();
+      server.onToolResponse = (payload: any) => {
+        const name: string = payload.functionResponses[0].name;
+        if (name.includes(':') && rule.colonCloses) return server.close(1007, COLON_CLOSE);
+        if (!name.includes(':') && rule.undeclaredCloses) return server.close(1007, 'Unknown function.');
+        setTimeout(() => {
+          server.emit(audioPart(4800));
+          server.emit({ serverContent: { outputTranscription: { text: 'The code word is marigold.' } } });
+          server.emit({ serverContent: { turnComplete: true } });
+        }, 5);
+      };
+      setTimeout(
+        () => server.emit({ toolCall: { functionCalls: [{ id: `call_${fake.servers.length}`, name: 'lookupConformanceCodeWord', args: {} }] } }),
+        5,
+      );
+    };
+  }
+  const sentNames = () =>
+    fake.servers.map((server) => server.sent.find(([kind]: [string]) => kind === 'toolResponse')![1].functionResponses[0].name);
+
+  it('passes, and reproduces the 1007 close, when a colon closes the session and a well-formed name does not', async () => {
+    fake.onConnect = serverWithNameRule({ colonCloses: true });
+    const result = await canaryToolResponseName(KEY, 'gemini-live-1', { settleMs: 200 });
+    expect(result).toMatchObject({ name: 'tool-response-name:gemini-live-1', status: 'pass', pass: true });
+    // Two sessions: a well-formed undeclared name, then the model's prefixed spelling sent verbatim.
+    expect(sentNames()).toEqual(['thinker_lookupConformanceCodeWord', 'thinker:lookupConformanceCodeWord']);
+    expect(result.metrics).toMatchObject({
+      wellFormedUndeclaredNameSession: 'open',
+      wellFormedUndeclaredNameReply: 'The code word is marigold.',
+      colonNameSession: 'closed(1007)',
+      colonNameCloseReason: COLON_CLOSE,
+    });
+    expect(result.detail).toContain('still closes it (1007)');
+  });
+
+  it('still passes, and says so, if the provider stops closing the session on a colon', async () => {
+    fake.onConnect = serverWithNameRule({ colonCloses: false });
+    const result = await canaryToolResponseName(KEY, 'gemini-live-1', { settleMs: 200 });
+    expect(result.status).toBe('pass');
+    expect(result.metrics).toMatchObject({ colonNameSession: 'open' });
+    expect(result.detail).toContain('no longer closes it');
+  });
+
+  it('reports CONTRACT CHANGED when a well-formed undeclared name closes the session', async () => {
+    fake.onConnect = serverWithNameRule({ colonCloses: true, undeclaredCloses: true });
+    const result = await canaryToolResponseName(KEY, 'gemini-live-1', { settleMs: 200 });
+    expect(result.status).toBe('contract-changed');
+    expect(result.detail).toContain("'thinker_lookupConformanceCodeWord' closed the session (1007");
+  });
 });
 
 // ---------------------------------------------------------------------------

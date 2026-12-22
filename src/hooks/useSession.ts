@@ -51,10 +51,12 @@ import { useAudioMixer } from './useAudioMixer';
 import { DEFAULT_LIVE_MODEL, getLiveModelInfo } from '../services/liveModels';
 import type { ThinkingRequest } from '../services/liveModels';
 import {
+  END_SESSION_TOOL_NAME,
   LIVE_API_VERSION,
   buildLiveConnectConfig,
   resolveLiveModel,
 } from '../services/liveConnectConfig';
+import { resolveToolName, unknownToolResult, wireSafeToolName } from '../services/toolNames';
 import { encode } from '../services/audioUtils';
 import {
   createSession,
@@ -159,6 +161,13 @@ export interface UseSessionOptions {
   /**
    * Called when Gemini invokes a tool. The return value is sent back as the
    * tool result. Return a string describing the result.
+   *
+   * `name` is always a tool this session declared (`tools`, or the override
+   * passed to `startSession`). The Live model sometimes writes a declared
+   * name with a prefix (`thinker:getWeather`); the hook resolves that to the
+   * declared tool before calling this. A call that matches no declared tool
+   * is not passed on: the hook answers it with an error naming the tools
+   * that exist, so the model can recover.
    */
   onToolCall?: (name: string, args: Record<string, unknown>) => Promise<string>;
   /**
@@ -466,6 +475,11 @@ export function useSession(options: UseSessionOptions): UseSessionReturn {
 
   // The model the current connection is using (set at connect).
   const activeModelRef = useRef<string>(DEFAULT_LIVE_MODEL);
+  // The function names the current connection declared (set at connect, from
+  // the config actually sent, so it includes `endSession` and survives a
+  // re-render that changes `options.tools` mid-session). A tool call is
+  // resolved against this list before it is dispatched or answered.
+  const declaredToolNamesRef = useRef<string[]>([]);
   // True from the first audio chunk of a spoken reply until the provider says
   // that reply is fully generated (generationComplete / turnComplete /
   // interrupted). While true, an empty playback queue is a gap between
@@ -1156,10 +1170,13 @@ export function useSession(options: UseSessionOptions): UseSessionReturn {
    * out, then ask the app to end the session.
    */
   async function endSessionAfterGoodbye(
-    call: { id?: string; name?: string },
+    call: { id?: string },
     spokeBeforeCall: boolean,
   ): Promise<void> {
-    const name = call.name ?? 'endSession';
+    // Always the declared name, never the name the model wrote: a call that
+    // arrived as `thinker:endSession` answered under that name would close
+    // the socket with 1007 in the middle of the goodbye (see toolNames.ts).
+    const name = END_SESSION_TOOL_NAME;
     const toolExecution = getLiveModelInfo(activeModelRef.current)?.toolExecution;
     // On a model with asynchronous function calling, answering a tool call
     // makes the model speak again about the result ("The session has ended.").
@@ -1207,7 +1224,19 @@ export function useSession(options: UseSessionOptions): UseSessionReturn {
     // sent means the bot spoke while the tool ran.
     const botAudioAtCall = botAudioMessagesRef.current;
     for (const call of calls) {
-      const name = call.name ?? '';
+      // The name as the model wrote it, which is not always a declared name:
+      // the Live model now and then prefixes one (`thinker:resolve_time`).
+      // Resolve it to the declared tool BEFORE dispatching, and never put the
+      // model's own spelling in the function response: a `name` with a colon
+      // in it closes the session with 1007 (see services/toolNames.ts). The
+      // call id is what matches a response to its call.
+      const calledAs = call.name ?? '';
+      const declaredNames = declaredToolNamesRef.current;
+      const resolved = resolveToolName(calledAs, declaredNames);
+      const declared = declaredNames.includes(resolved);
+      // Dispatched, compared and recorded under `name`; answered under `replyName`.
+      const name = declared ? resolved : calledAs;
+      const replyName = wireSafeToolName(declared ? resolved : calledAs);
       const args = (call.args ?? {}) as Record<string, unknown>;
       // Args may carry user-provided content — include them only in debug mode.
       if (isDebugEnabled()) {
@@ -1216,8 +1245,15 @@ export function useSession(options: UseSessionOptions): UseSessionReturn {
         console.log(`[Session] Tool call: ${name}`);
       }
       toolCallCountRef.current++;
+      if (declared && calledAs !== name) {
+        console.warn(`[Session] Tool called as "${calledAs}"; running the declared tool "${name}"`);
+        logTurnEvent('tool-name-resolved', `calledAs=${calledAs} name=${name}`);
+      } else if (!declared) {
+        console.warn(`[Session] Tool call "${calledAs}" matches no declared tool; answering with an error as "${replyName}"`);
+        logTurnEvent('tool-name-unknown', `calledAs=${calledAs} replyName=${replyName}`);
+      }
 
-      if (name === 'endSession') {
+      if (name === END_SESSION_TOOL_NAME) {
         console.log('[Session] endSession tool called');
         // The goodbye said before the call was already persisted when the
         // tool call arrived (sealBotTurn('toolCall')). Acknowledge the call,
@@ -1231,7 +1267,12 @@ export function useSession(options: UseSessionOptions): UseSessionReturn {
       logTurnEvent('tool-dispatch-start', `name=${name}`);
       const dispatchStartMs = performance.now();
       let result = 'Tool executed.';
-      if (onToolCallRef.current) {
+      if (!declared) {
+        // No such tool in this session. Do not hand an invented name to the
+        // app: tell the model, with the names that do exist, so it can call
+        // the one it meant. The session stays open.
+        result = unknownToolResult(calledAs, declaredNames);
+      } else if (onToolCallRef.current) {
         try {
           result = await onToolCallRef.current(name, args);
           // Tool result bodies may carry user data — only log in debug mode.
@@ -1276,6 +1317,7 @@ export function useSession(options: UseSessionOptions): UseSessionReturn {
         // A bookkeeping result the app marked silent is taken without speech,
         // provided the bot has said something (else it would go quiet).
         const silent =
+          declared &&
           !!silentToolsRef.current?.includes(name) &&
           getLiveModelInfo(activeModelRef.current)?.toolExecution === 'non-blocking-default' &&
           (spokeBeforeCall || botAudioMessagesRef.current > botAudioAtCall);
@@ -1284,13 +1326,13 @@ export function useSession(options: UseSessionOptions): UseSessionReturn {
             functionResponses: [
               {
                 id: call.id,
-                name,
+                name: replyName,
                 response: { result },
                 ...(silent ? { scheduling: 'SILENT' as FunctionResponseScheduling } : {}),
               },
             ],
           });
-          logTurnEvent('tool-response-sent', `name=${name}${silent ? ' scheduling=SILENT' : ''}`);
+          logTurnEvent('tool-response-sent', `name=${replyName}${silent ? ' scheduling=SILENT' : ''}`);
         } catch (err) {
           console.error(`[Session] sendToolResponse failed for ${name}:`, err);
           errorCountRef.current++;
@@ -1337,6 +1379,11 @@ export function useSession(options: UseSessionOptions): UseSessionReturn {
       resumptionHandle: resumptionHandleRef.current,
     });
     activeModelRef.current = activeModel;
+    declaredToolNamesRef.current = (liveConfig.tools ?? []).flatMap((tool) =>
+      'functionDeclarations' in tool
+        ? (tool.functionDeclarations ?? []).flatMap((d) => (d.name ? [d.name] : []))
+        : [],
+    );
     // A new connection starts with nothing being generated and no status.
     generatingRef.current = false;
     spokeThisTurnRef.current = false;

@@ -50,6 +50,13 @@ export {
   buildLiveConnectConfig,
 } from '../services/liveConnectConfig';
 export type { BuildLiveConnectConfigParams } from '../services/liveConnectConfig';
+export {
+  UNKNOWN_TOOL_WIRE_NAME,
+  isWireSafeToolName,
+  resolveToolName,
+  unknownToolResult,
+  wireSafeToolName,
+} from '../services/toolNames';
 
 export { LiveTestSession, LiveSetupError, LiveWaitError, formatLiveTrace } from './LiveTestSession';
 export type {
@@ -109,6 +116,7 @@ export {
   canaryRegistryFreshness,
   canaryToolCallOrdering,
   canarySilentToolResponse,
+  canaryToolResponseName,
   checkModelListed,
   checkEphemeralToken,
   checkLatency,

@@ -66,6 +66,13 @@ export {
   buildLiveConnectConfig,
 } from './services/liveConnectConfig';
 export type { BuildLiveConnectConfigParams } from './services/liveConnectConfig';
+export {
+  UNKNOWN_TOOL_WIRE_NAME,
+  isWireSafeToolName,
+  resolveToolName,
+  unknownToolResult,
+  wireSafeToolName,
+} from './services/toolNames';
 export { useAuth } from './hooks/useAuth';
 export { useAudioMixer } from './hooks/useAudioMixer';
 export type { AudioMixerHandle } from './hooks/useAudioMixer';

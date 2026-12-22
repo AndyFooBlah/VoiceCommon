@@ -35,6 +35,7 @@ import type { FunctionDeclaration, LiveConnectConfig } from '@google/genai';
 import { LIVE_API_VERSION } from '../services/liveConnectConfig';
 import { LIVE_MODELS, getLiveModelInfo, resolveThinkingConfig } from '../services/liveModels';
 import type { ThinkingRequest } from '../services/liveModels';
+import { resolveToolName, wireSafeToolName } from '../services/toolNames';
 import { LiveSetupError, LiveTestSession, LiveWaitError, formatLiveTrace } from './LiveTestSession';
 import type { LiveToolCall } from './LiveTestSession';
 import { loadSpeechFixture } from './fixtures';
@@ -451,7 +452,9 @@ export function checkToolRoundTrip(
       if (!event) continue;
       cursor = session.trace.indexOf(event) + 1;
       for (const call of event.calls) {
-        if (call.name === active.expectTool && !wanted) {
+        // The model sometimes writes a declared name with a prefix
+        // (`thinker:<tool>`); it is still a call to that tool.
+        if (resolveToolName(call.name, declaredToolNames(config)) === active.expectTool && !wanted) {
           wanted = call;
           callT = event.t;
         } else {
@@ -975,6 +978,11 @@ export function canaryToolBehaviorContract(
   });
 }
 
+/** True when `call` is the probe tool, however the model spelled its name. */
+function isProbeCall(call: LiveToolCall): boolean {
+  return resolveToolName(call.name, [BUILTIN_PROBE.expectTool]) === BUILTIN_PROBE.expectTool;
+}
+
 /** Minimal setup for a model-level canary: audio out, one probe tool. */
 function canaryToolConfig(model: string): LiveConnectConfig {
   let thinkingConfig: LiveConnectConfig['thinkingConfig'];
@@ -1021,12 +1029,12 @@ export function canaryToolCallOrdering(
     const since = session.mark();
     session.sendText(BUILTIN_PROBE.prompt);
     const callEvent = await session.waitFor(
-      (e) => e.type === 'toolCall' && e.calls.some((c) => c.name === BUILTIN_PROBE.expectTool),
+      (e) => e.type === 'toolCall' && e.calls.some(isProbeCall),
       timeoutMs,
       { since, description: 'the probe tool call' },
     );
     const callIndex = session.trace.indexOf(callEvent);
-    const call = (callEvent as { calls: LiveToolCall[] }).calls.find((c) => c.name === BUILTIN_PROBE.expectTool)!;
+    const call = (callEvent as { calls: LiveToolCall[] }).calls.find(isProbeCall)!;
     // A tool that takes a moment, as a real one does.
     await new Promise((r) => setTimeout(r, 500));
     const responded = session.mark();
@@ -1108,11 +1116,11 @@ export function canarySilentToolResponse(
     const since = session.mark();
     session.sendText(BUILTIN_PROBE.prompt);
     const callEvent = await session.waitFor(
-      (e) => e.type === 'toolCall' && e.calls.some((c) => c.name === BUILTIN_PROBE.expectTool),
+      (e) => e.type === 'toolCall' && e.calls.some(isProbeCall),
       options.timeoutMs ?? 30_000,
       { since, description: 'the probe tool call' },
     );
-    const call = (callEvent as { calls: LiveToolCall[] }).calls.find((c) => c.name === BUILTIN_PROBE.expectTool)!;
+    const call = (callEvent as { calls: LiveToolCall[] }).calls.find(isProbeCall)!;
     const responded = session.mark();
     session.respondToTool(call, BUILTIN_PROBE.result ?? 'ok', { scheduling: FunctionResponseScheduling.SILENT });
     await new Promise((r) => setTimeout(r, quietMs));
@@ -1133,6 +1141,90 @@ export function canarySilentToolResponse(
       };
     }
     return { status: 'pass', detail: `no speech in the ${quietMs} ms after a SILENT tool response`, metrics };
+  });
+}
+
+/**
+ * Canary: what the Live API accepts as a function response `name`.
+ *
+ * The Live model sometimes calls a declared tool under a prefixed name
+ * (`thinker:<tool>`). `useSession` used to echo that name back, and the
+ * provider closed the session with 1007 (VoiceCommon#96). Since 0.17.3 the
+ * hook answers every call by its id under a well-formed name: the declared
+ * name, or for a call that matches no declared tool the model's name with
+ * the offending characters replaced. This canary measures both halves on the
+ * real API, one session each:
+ *
+ *   1. The probe call is answered under a well-formed name that is NOT
+ *      declared. The session must stay open: this is what the hook relies on
+ *      for a call to a tool that does not exist. `contract-changed` if the
+ *      provider closes it.
+ *   2. The probe call is answered under `thinker:<tool>`, sent verbatim. This
+ *      reproduces the defect. It is recorded, not required: if the provider
+ *      stops closing the session on a colon the canary still passes and says so.
+ */
+export function canaryToolResponseName(
+  apiKey: string,
+  model: string,
+  options: { apiVersion?: string; settleMs?: number; timeoutMs?: number } = {},
+): Promise<LiveCheckResult> {
+  const settleMs = options.settleMs ?? 6_000;
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  return runCheck(`tool-response-name:${model}`, apiKey, async (open): Promise<Outcome> => {
+    /** One session: get the probe call, answer it under `name`, watch what happens. */
+    const answerUnder = async (name: (declared: string) => string, verbatimName: boolean) => {
+      const session = await open({ model, config: canaryToolConfig(model), apiVersion: options.apiVersion });
+      const since = session.mark();
+      session.sendText(BUILTIN_PROBE.prompt);
+      const callEvent = await session.waitFor(
+        (e) => e.type === 'toolCall' && e.calls.some(isProbeCall),
+        timeoutMs,
+        { since, description: 'the probe tool call' },
+      );
+      const call = (callEvent as { calls: LiveToolCall[] }).calls.find(isProbeCall)!;
+      const sentName = name(BUILTIN_PROBE.expectTool);
+      const responded = session.mark();
+      session.respondToTool({ id: call.id, name: sentName }, BUILTIN_PROBE.result ?? 'ok', { verbatimName });
+      // Wait for the reply to be heard, the socket to close, or the settle time.
+      const deadline = Date.now() + settleMs;
+      while (Date.now() < deadline && !session.closed) {
+        if (wordMatchRatio(BUILTIN_PROBE.expectInReply ?? '', session.outputText(responded)) >= 1) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const closed = session.closed;
+      const reply = session.outputText(responded).trim();
+      await session.close().catch(() => undefined);
+      return { sentName, closed, reply, calledAs: call.name };
+    };
+
+    const safe = await answerUnder((declared) => wireSafeToolName(`thinker:${declared}`), false);
+    const colon = await answerUnder((declared) => `thinker:${declared}`, true);
+    const describe = (r: { closed: { code: number | undefined; reason: string } | null }) =>
+      r.closed ? `closed(${r.closed.code ?? 'no code'})` : 'open';
+    const metrics = {
+      wellFormedUndeclaredName: safe.sentName,
+      wellFormedUndeclaredNameSession: describe(safe),
+      wellFormedUndeclaredNameReply: clip(safe.reply, 60),
+      colonName: colon.sentName,
+      colonNameSession: describe(colon),
+      colonNameCloseReason: clip(colon.closed?.reason ?? '', 120),
+      modelCalledProbeAs: [safe.calledAs, colon.calledAs].join(','),
+    };
+    if (safe.closed) {
+      return {
+        status: 'contract-changed',
+        detail: `PROVIDER CONTRACT CHANGED for ${model}: a function response under the well-formed but undeclared name '${safe.sentName}' closed the session (${safe.closed.code ?? 'no code'} "${safe.closed.reason}"). useSession answers a call to an unknown tool this way; see src/services/toolNames.ts.`,
+        metrics,
+      };
+    }
+    const colonNote = colon.closed
+      ? `a name with a colon ('${colon.sentName}') still closes it (${colon.closed.code ?? 'no code'})`
+      : `a name with a colon ('${colon.sentName}') no longer closes it`;
+    return {
+      status: 'pass',
+      detail: `a reply under the well-formed undeclared name '${safe.sentName}' keeps the session open; ${colonNote}`,
+      metrics,
+    };
   });
 }
 

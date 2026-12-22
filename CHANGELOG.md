@@ -4,6 +4,53 @@ All notable changes to `@andyfooblah/voice-common`. Entries before 0.14.0 were
 reconstructed from git history; where interim work shipped without a version
 bump it is folded into the next released version.
 
+## 0.17.3 (2026-12-22)
+
+**A tool the model calls under a prefixed name no longer ends the session.** Bug fix in `useSession`
+and the test kit; apps on `^0.17.0` pick it up with a reinstall. Upgrade if your app declares tools.
+
+The Live model sometimes writes a declared tool's name with a prefix: `thinker:resolve_time` for
+`resolve_time`. `useSession` passed that name to `onToolCall` and echoed it in the function response.
+The Live API closes the session with code 1007 when a function response's `name` contains a colon
+("Unsupported BidiGenerateContent field(s) for this model: tool_response.function_responses.name"),
+so the session ended in the middle of an answer. It was seen in 1 of 27 scripted conversations on
+`gemini-live-1` (weatherbot-app#91, VoiceCommon#96). The call id is what matches a response to its
+call; the name only has to be well formed.
+
+- **The hook resolves the name before dispatching.** A name that is not declared, but whose part after
+  the last colon is, runs that declared tool. `onToolCall`, `silentTools`, the `endSession` check and
+  the transcript all use the declared name.
+- **A function response never carries a malformed name.** Every call is answered by its id under the
+  declared name. This includes `endSession`: a call written as `thinker:endSession` is answered under
+  `endSession` and the goodbye plays out.
+- **A call that matches no declared tool is answered with an error**, under a well-formed name (the
+  model's name with the offending characters replaced), and is no longer passed to `onToolCall`. The
+  error names the tools that exist, so the model can call the one it meant, and the session stays
+  open. The call is recorded in the transcript as the model made it. If your `onToolCall` had a branch
+  for names you never declared, it is no longer reached.
+- The declared names are taken from the config the connection was opened with, so they include tools
+  passed to `startSession` and the injected `endSession`.
+- New exports from both entries: `resolveToolName`, `wireSafeToolName`, `isWireSafeToolName`,
+  `unknownToolResult`.
+
+Test kit:
+
+- `LiveTestSession.respondToTool` answers under a well-formed name, as the hook does. Pass
+  `verbatimName: true` to send the name untouched.
+- `tool-round-trip` and the tool canaries recognise a prefixed call as a call to the probed tool.
+- New canary `canaryToolResponseName` (`tool-response-name:<model>`), two sessions: a response under a
+  well-formed undeclared name must keep the session open (`contract-changed` if not), and a response
+  under `thinker:<tool>` is sent verbatim to record whether the provider still closes on a colon.
+
+Thirty-seven new offline tests, including replays of real recordings with the call's name rewritten in
+memory. Thirteen of the new hook tests fail on 0.17.2.
+
+Measured on the real API on 2026-12-22 (live suite, 56 of 56): on `gemini-live-1` a response under
+`thinker:<tool>` closes the session with 1007 and the message above, and the same call answered under
+`thinker_<tool>` is accepted and the bot speaks the result. `gemini-3.8-live`,
+`gemini-3.8-live-extended-thinking` and the 3.1 preview accept the colon, so the defect arrived with
+the move to `gemini-live-1` in 0.17.0.
+
 ## 0.17.2 (2026-12-21)
 
 **The test kit's `tool-round-trip` check hears the answer on `gemini-live-1`.** Test kit only; the

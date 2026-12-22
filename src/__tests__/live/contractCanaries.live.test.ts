@@ -33,6 +33,7 @@ import {
   canaryThinkingContract,
   canaryToolBehaviorContract,
   canaryToolCallOrdering,
+  canaryToolResponseName,
   checkEphemeralToken,
   checkModelListed,
   checkSetupAccepted,
@@ -68,6 +69,16 @@ describeLive('live: provider-contract canaries', () => {
   it.each(MEASURED)('a SILENT tool response is not followed by speech: %s', async (model) => {
     // Skips itself for models useSession never sends SILENT to.
     expectCheck(await canarySilentToolResponse(LIVE_API_KEY, model), model);
+  });
+
+  // useSession answers every tool call by its id under a well-formed name,
+  // because the model sometimes writes a declared name with a prefix and a
+  // colon in the response name closes the session (VoiceCommon#96). One
+  // session per half: the well-formed undeclared name the hook falls back to
+  // must keep the session open; the colon spelling is sent verbatim to record
+  // whether the provider still closes on it.
+  it.each(MEASURED)('a tool response under a well-formed undeclared name keeps the session open: %s', async (model) => {
+    expectCheck(await canaryToolResponseName(LIVE_API_KEY, model), model);
   });
 
   it('no dialogue Live model is listed that the registry does not know', async () => {

@@ -213,10 +213,17 @@ vi.stubGlobal('URL', {
 // Test helpers
 // ---------------------------------------------------------------------------
 
+/** A minimal declaration for a tool a test makes the model call. */
+const declareTool = (name: string) =>
+  ({ name, description: `${name} (test)`, parameters: { type: 'OBJECT', properties: {} } }) as any;
+
 const DEFAULT_OPTIONS = {
   userId: 'user-123',
   systemInstruction: 'You are a helpful assistant.',
   autoGreetText: 'Hello! How can I help?',
+  // The tools the tests below make the model call. The hook resolves every
+  // call against the session's declared tools (plus the injected endSession).
+  tools: ['myTool', 'slowTool', 'getWeather'].map(declareTool),
 };
 
 // Typed against UseSessionOptions itself rather than a hand-maintained copy,
@@ -911,19 +918,130 @@ describe('tool call dispatch', () => {
     await act(async () => {
       capturedCallbacks.current.onmessage?.({
         toolCall: {
-          functionCalls: [{ id: 'call-3', name: 'unknownTool', args: {} }],
+          functionCalls: [{ id: 'call-3', name: 'myTool', args: {} }],
         },
       });
       await new Promise((res) => setTimeout(res, 10));
     });
 
-    expect(mockLiveSession.sendToolResponse).toHaveBeenCalledWith(
-      expect.objectContaining({
-        functionResponses: [
-          expect.objectContaining({ name: 'unknownTool' }),
-        ],
-      }),
+    expect(mockLiveSession.sendToolResponse).toHaveBeenCalledWith({
+      functionResponses: [{ id: 'call-3', name: 'myTool', response: { result: 'Tool executed.' } }],
+    });
+  });
+
+  // The Live model sometimes writes a declared tool's name with a prefix
+  // (`thinker:myTool`). Echoing that name in the function response closes the
+  // session with 1007 (VoiceCommon#96): the hook resolves the name first and
+  // always answers under a well-formed one.
+  describe('a tool name as the model wrote it', () => {
+    async function callTool(call: { id: string; name?: string; args?: unknown }, options: Partial<UseSessionOptions> = {}) {
+      const onToolCall = vi.fn().mockResolvedValue('Tool result');
+      const rendered = renderSession({ onToolCall, ...options });
+      await startSession(rendered.result);
+      await act(async () => {
+        capturedCallbacks.current.onmessage?.({ toolCall: { functionCalls: [call] } });
+        await new Promise((res) => setTimeout(res, 10));
+      });
+      const responses = mockLiveSession.sendToolResponse.mock.calls.map((c) => c[0].functionResponses[0]);
+      return { onToolCall, responses, result: rendered.result };
+    }
+
+    it('an ordinary declared name is dispatched and answered under that name', async () => {
+      const { onToolCall, responses, result } = await callTool({ id: 'call-10', name: 'myTool', args: { x: 1 } });
+      expect(onToolCall).toHaveBeenCalledTimes(1);
+      expect(onToolCall).toHaveBeenCalledWith('myTool', { x: 1 });
+      expect(responses).toEqual([{ id: 'call-10', name: 'myTool', response: { result: 'Tool result' } }]);
+      expect(result.current.messages.find((m) => m.role === 'tool')?.toolName).toBe('myTool');
+    });
+
+    it('a prefixed name that resolves runs the declared tool and is answered under the declared name', async () => {
+      const { onToolCall, responses, result } = await callTool({ id: 'call-11', name: 'thinker:myTool', args: { x: 1 } });
+      // The app sees the declared name, with the model's arguments.
+      expect(onToolCall).toHaveBeenCalledTimes(1);
+      expect(onToolCall).toHaveBeenCalledWith('myTool', { x: 1 });
+      // Same call id, declared name, the tool's real result.
+      expect(responses).toEqual([{ id: 'call-11', name: 'myTool', response: { result: 'Tool result' } }]);
+      // The record shows the tool that ran.
+      const toolMsg = result.current.messages.find((m) => m.role === 'tool');
+      expect(toolMsg).toMatchObject({ text: '[myTool]', toolName: 'myTool', toolResult: 'Tool result' });
+    });
+
+    it('resolves on the part after the LAST colon', async () => {
+      const { onToolCall, responses } = await callTool({ id: 'call-12', name: 'a:b:getWeather' });
+      expect(onToolCall).toHaveBeenCalledWith('getWeather', {});
+      expect(responses[0]).toMatchObject({ id: 'call-12', name: 'getWeather' });
+    });
+
+    it('a prefixed name that does not resolve is not dispatched; it is answered with an error under a well-formed name', async () => {
+      const { onToolCall, responses, result } = await callTool({ id: 'call-13', name: 'thinker:lookup_sensor', args: { id: 7 } });
+      // The app never sees a tool it did not declare.
+      expect(onToolCall).not.toHaveBeenCalled();
+      // Still answered (an unanswered call would stall the model), by id,
+      // under a name without a colon, with an error the model can act on.
+      expect(responses).toHaveLength(1);
+      expect(responses[0].id).toBe('call-13');
+      expect(responses[0].name).toBe('thinker_lookup_sensor');
+      expect(responses[0].name).toMatch(/^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/);
+      expect(responses[0].response.result).toMatch(/^Tool error: no tool named "thinker:lookup_sensor"/);
+      expect(responses[0].response.result).toContain('myTool, slowTool, getWeather, endSession');
+      expect(responses[0].scheduling).toBeUndefined();
+      // The call is in the record as the model made it, with the error.
+      const toolMsg = result.current.messages.find((m) => m.role === 'tool');
+      expect(toolMsg?.toolName).toBe('thinker:lookup_sensor');
+      expect(toolMsg?.toolResult).toMatch(/^Tool error: /);
+      // The session carries on.
+      expect(result.current.connectionStatus).toBe(ConnectionStatus.CONNECTED);
+      expect(mockLiveSession.close).not.toHaveBeenCalled();
+    });
+
+    it('an undeclared name without a prefix is answered with an error under its own (well-formed) name', async () => {
+      const { onToolCall, responses } = await callTool({ id: 'call-14', name: 'inventedTool' });
+      expect(onToolCall).not.toHaveBeenCalled();
+      expect(responses[0]).toMatchObject({ id: 'call-14', name: 'inventedTool' });
+      expect(responses[0].response.result).toMatch(/^Tool error: no tool named "inventedTool"/);
+    });
+
+    it('a call with no name at all is still answered, under a placeholder name', async () => {
+      const { onToolCall, responses } = await callTool({ id: 'call-15' });
+      expect(onToolCall).not.toHaveBeenCalled();
+      expect(responses[0]).toMatchObject({ id: 'call-15', name: 'unknown_tool' });
+    });
+
+    it.each(['thinker:myTool', 'thinker:nope', ':', 'x:', 'a:b:c', 'tool with spaces:x'])(
+      'never sends a function response whose name contains a colon (%s)',
+      async (name) => {
+        const { responses } = await callTool({ id: 'call-colon', name });
+        expect(responses).toHaveLength(1);
+        expect(responses[0].id).toBe('call-colon');
+        expect(responses[0].name).toMatch(/^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/);
+      },
     );
+
+    it('resolves against the tools passed to startSession, not the hook options', async () => {
+      const onToolCall = vi.fn().mockResolvedValue('from override');
+      const { result } = renderSession({ onToolCall });
+      await act(async () => {
+        await result.current.startSession(undefined, undefined, [declareTool('fetchedTool')]);
+      });
+      await act(async () => {
+        capturedCallbacks.current.onmessage?.({
+          toolCall: {
+            functionCalls: [
+              { id: 'call-16', name: 'thinker:fetchedTool', args: {} },
+              // Declared in the hook options, but not for THIS session.
+              { id: 'call-17', name: 'myTool', args: {} },
+            ],
+          },
+        });
+        await new Promise((res) => setTimeout(res, 10));
+      });
+      expect(onToolCall).toHaveBeenCalledTimes(1);
+      expect(onToolCall).toHaveBeenCalledWith('fetchedTool', {});
+      const responses = mockLiveSession.sendToolResponse.mock.calls.map((c) => c[0].functionResponses[0]);
+      expect(responses[0]).toMatchObject({ id: 'call-16', name: 'fetchedTool', response: { result: 'from override' } });
+      expect(responses[1]).toMatchObject({ id: 'call-17', name: 'myTool' });
+      expect(responses[1].response.result).toMatch(/^Tool error: /);
+    });
   });
 
   it('adds a tool message to the messages array', async () => {
@@ -1100,6 +1218,37 @@ describe('endSession tool', () => {
         { id: 'end-call-1', name: 'endSession', response: { result: 'ok' } },
       ],
     });
+  });
+
+  it('a call written as thinker:endSession ends the session and is answered under the declared name', async () => {
+    // Answered under the model's spelling, the socket would close with 1007
+    // before the goodbye had played (VoiceCommon#96).
+    const onSessionEndRequest = vi.fn();
+    const onToolCall = vi.fn().mockResolvedValue('unused');
+    const { result } = renderSession({ onSessionEndRequest, onToolCall });
+    await startSession(result);
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        capturedCallbacks.current.onmessage?.({
+          toolCall: { functionCalls: [{ id: 'end-call-prefixed', name: 'thinker:endSession', args: {} }] },
+        });
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(mockLiveSession.sendToolResponse).toHaveBeenCalledTimes(1);
+      expect(mockLiveSession.sendToolResponse).toHaveBeenCalledWith({
+        functionResponses: [{ id: 'end-call-prefixed', name: 'endSession', response: { result: 'ok' } }],
+      });
+      expect(onToolCall).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(onSessionEndRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('calls onSessionEndRequest after sending the tool response, once the bot has had time to reply', async () => {
@@ -1370,7 +1519,7 @@ describe('liveModel / thinkingLevel', () => {
     // One code path: what the hook sends is what the builder (and therefore
     // the live conformance kit) produces for the same inputs.
     expect(mockLiveConnect.mock.calls[0][0].config).toEqual(
-      buildLiveConnectConfig({ systemInstruction: DEFAULT_OPTIONS.systemInstruction }),
+      buildLiveConnectConfig({ systemInstruction: DEFAULT_OPTIONS.systemInstruction, tools: DEFAULT_OPTIONS.tools }),
     );
   });
 

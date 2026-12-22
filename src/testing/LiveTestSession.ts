@@ -35,6 +35,7 @@ import type {
   Session,
 } from '@google/genai';
 import { LIVE_API_VERSION } from '../services/liveConnectConfig';
+import { wireSafeToolName } from '../services/toolNames';
 import { INPUT_SAMPLE_RATE, pcmBytesForMs, silencePcm } from './audio';
 import { makeRedactor } from './redact';
 
@@ -459,23 +460,31 @@ export class LiveTestSession {
   /**
    * Answer a tool call. A string result is wrapped as `{ result }`, which is
    * exactly what `useSession` sends for an `onToolCall` return value.
+   *
+   * The response goes out under a well-formed name (`wireSafeToolName`), as
+   * `useSession` sends it: the Live model sometimes writes a call's name with
+   * a prefix (`thinker:getWeather`), and a function response whose `name`
+   * contains a colon closes the session with 1007. The call id is what
+   * matches the response to the call. Pass `verbatimName: true` to send
+   * `call.name` untouched (provider-contract probes only).
    */
   respondToTool(
     call: Pick<LiveToolCall, 'id' | 'name'>,
     result: string | Record<string, unknown>,
-    options: { scheduling?: FunctionResponseScheduling } = {},
+    options: { scheduling?: FunctionResponseScheduling; verbatimName?: boolean } = {},
   ): void {
+    const name = options.verbatimName ? call.name : wireSafeToolName(call.name);
     this.requireOpen().sendToolResponse({
       functionResponses: [
         {
           id: call.id,
-          name: call.name,
+          name,
           response: typeof result === 'string' ? { result } : result,
           ...(options.scheduling ? { scheduling: options.scheduling } : {}),
         },
       ],
     });
-    this.push({ type: 'sentToolResponse', id: call.id, name: call.name });
+    this.push({ type: 'sentToolResponse', id: call.id, name });
   }
 
   // -------------------------------------------------------------------------
